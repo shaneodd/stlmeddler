@@ -9,7 +9,7 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 
 | # | Candidate | Strength | Status |
 |---|-----------|----------|--------|
-| 1 | Lift the reconstruct workflow out of the Qt slot | Strong | **Selected — next up** |
+| 1 | Lift the reconstruct workflow out of the Qt slot | Strong | **Selected — design settled, build pending** |
 | 2 | Reshape the MeshViewer facade | Strong | Open |
 | 3 | Name the OCP kernel behind step_ops' privates | Strong | Open |
 | 4 | Give SceneObject behaviour, not a dict | Strong | Open |
@@ -22,15 +22,26 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 
 ---
 
-## Candidate 1 — Lift the reconstruct workflow out of the Qt slot ✅ Selected
+## Candidate 1 — Lift the reconstruct workflow out of the Qt slot ✅ Selected · design settled 2026-11-29
 
-- [ ] Extract a headless `reconstruct_session` module: input `(verts, tris)`, output final `FeatureSet` or cancel; owns the detect → review → re-detect loop
-- [ ] Move policy into it: `DetectOptions(plane_distance=0.2, cylinder_distance=0.2)` defaults, snap-list validation fallback ("keep previous list on ValueError"), `.step` path-suffix normalization
-- [ ] Define the Review seam: features in → one decision value out `{accept(features) | redetect(opts, snap) | cancel}` — no mutable flag polling
-- [ ] Qt `FeatureReviewDialog` becomes an adapter at that seam (drops `redetect_requested`, absorbs Candidate 5)
-- [ ] Single arc-policy predicate shared by session, dialog checkbox default, and `features_to_step` (today: three copies of the 270° rule — `cad_build.py:42`, `review_dialog.py:131`, `convex_arc_min=0.0` at `window.py:584`)
-- [ ] Headless workflow tests driving a scripted fake Review adapter (no display needed)
-- [ ] Shrink `window.reconstruct_active_cad` to: gather input → run session → show result
+**Settled design** (grilling rounds 1–2; terms live in `GLOSSARY.md`):
+
+- **Reconstruction session**: new module `src/reconstruct_session.py`. Input `(verts, tris)` + a Reviewer; output result union `Completed(features) | Cancelled | Failed(reason)`. No Qt, no filesystem I/O. Detection failure mid-loop is a domain outcome (`Failed`), not an exception.
+- **Review seam**: one-method `Reviewer` Protocol returning frozen-dataclass decisions `Accept(features) / Redetect(opts, snap) / Cancel()`. Two adapters from day one: Qt dialog (prod), scripted fake (tests). The mutable-flag protocol dies.
+- Policy owned by the session: named constant `SCAN_DEFAULTS = DetectOptions(plane_distance=0.2, cylinder_distance=0.2)` (`reconstruct.py`'s strict defaults untouched); snap-list ValueError fallback ("keep previous list"); pure helper `normalize_step_path()` exported for GUI use — window owns only the QFileDialog call.
+- **Wall rebuild threshold** single-sourced: `cad_build.wall_worth_rebuilding(hole)` predicate feeds the dialog checkbox default; `features_to_step(..., reviewed=True)` (**Reviewed build**) replaces the magic `convex_arc_min=0.0` at `window.py:584`.
+- Session boundary: stops at the accepted FeatureSet — window then runs save-dialog → `normalize_step_path` → `features_to_step(reviewed=True)` in its own try/except, and maps the result union to dialogs at its boundary (first taste of Candidate 8).
+- Qt side: separate adapter `QtFeatureReviewer` in `review_dialog.py` constructs a fresh dialog per `review()` call; `redetect_requested` becomes private.
+- Redetect loop stays unbounded — Cancel is the exit (YAGNI on guards).
+
+**Build steps:**
+
+- [ ] Create `src/reconstruct_session.py`: Reviewer Protocol, decision + result dataclasses, session loop, `SCAN_DEFAULTS`, `normalize_step_path`
+- [ ] `cad_build`: export `wall_worth_rebuilding(hole)`; add `reviewed: bool = False` to `features_to_step`, retire the magic-0.0 call pattern
+- [ ] `review_dialog`: add `QtFeatureReviewer` adapter; privatize `redetect_requested`; checkbox default uses the shared predicate
+- [ ] Shrink `window.reconstruct_active_cad` to: gather input → run session → map result (save dialog + build on Completed)
+- [ ] New `tests/test_reconstruct_session.py`: scripted fake Reviewers — accept-first, redetect-once-then-accept, cancel, invalid-snap-list recovery, detection-failure → Failed
+- [ ] Follow-up tick: migrate `test_review_dialog.py` off privates (`dialog._combos[0]`, `dialog._uses[1]`)
 
 **Files:** `src/gui/window.py:536–592` · `src/cad_build.py:42` · `src/gui/review_dialog.py:78, 131, 206–249`
 
