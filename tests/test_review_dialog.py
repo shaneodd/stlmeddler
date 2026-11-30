@@ -72,17 +72,17 @@ def test_table_rows_and_combos(qapp):
     assert dialog.table.item(0, 0).text() == "Hole (through)"
     assert dialog.table.item(1, 0).text() == "Hole (blind)"
     assert dialog.table.item(0, 1).text() == "5.994"
-    assert dialog._combos[0].currentText() == "6"
-    assert dialog._combos[1].currentText() == "8"
-    assert "3.2" in [dialog._combos[0].itemText(i) for i in
-                     range(dialog._combos[0].count())]
-    assert dialog._uses[0].isChecked()
+    assert dialog.table.cellWidget(0, 2).currentText() == "6"
+    assert dialog.table.cellWidget(1, 2).currentText() == "8"
+    assert "3.2" in [dialog.table.cellWidget(0, 2).itemText(i) for i in
+                     range(dialog.table.cellWidget(0, 2).count())]
+    assert dialog.table.cellWidget(0, 4).isChecked()
 
 
 def test_override_and_drop(qapp):
     dialog = _dialog(qapp)
-    dialog._combos[0].setCurrentText("5.5")
-    dialog._uses[1].setChecked(False)
+    dialog.table.cellWidget(0, 2).setCurrentText("5.5")
+    dialog.table.cellWidget(1, 4).setChecked(False)
     result = dialog.feature_set()
     assert len(result.holes) == 1
     assert result.holes[0].diameter == pytest.approx(5.5)
@@ -93,14 +93,14 @@ def test_override_and_drop(qapp):
 # --------------------------------------------------------------------- #
 def test_snap_edit_updates_list_without_clobbering_text(qapp):
     dialog = _dialog(qapp)
-    dialog._combos[0].setCurrentText("5.5")  # hand-typed override
+    dialog.table.cellWidget(0, 2).setCurrentText("5.5")  # hand-typed override
     dialog.snap_edit.setPlainText("6.5\n8.5")
     assert dialog.snap_list().hole_diameters == (6.5, 8.5)
     # dropdown items follow the editor...
-    assert "6.5" in [dialog._combos[0].itemText(i) for i in
-                     range(dialog._combos[0].count())]
+    assert "6.5" in [dialog.table.cellWidget(0, 2).itemText(i) for i in
+                     range(dialog.table.cellWidget(0, 2).count())]
     # ...but typed overrides survive live edits
-    assert dialog._combos[0].currentText() == "5.5"
+    assert dialog.table.cellWidget(0, 2).currentText() == "5.5"
 
 
 def test_snap_list_validation(qapp):
@@ -138,8 +138,8 @@ def test_import_export_json(qapp, tmp_path, monkeypatch):
     assert dialog.snap_list().hole_diameters == (5.9, 8.0)
     assert dialog.snap_tol_spin.value() == pytest.approx(0.2)
     # import re-snaps the whole table through the imported list
-    assert dialog._combos[0].currentText() == "5.9"
-    assert dialog._combos[1].currentText() == "8"
+    assert dialog.table.cellWidget(0, 2).currentText() == "5.9"
+    assert dialog.table.cellWidget(1, 2).currentText() == "8"
 
     out = tmp_path / "out.json"
     monkeypatch.setattr(QFileDialog, "getSaveFileName",
@@ -164,11 +164,129 @@ def test_detect_options_merge(qapp):
     assert opts.plane_min_seed_faces == base.plane_min_seed_faces
 
 
-def test_redetect_button_accepts_with_flag(qapp):
+def test_redetect_button_accepts_dialog(qapp):
     dialog = _dialog(qapp)
     dialog.redetect_button.click()
-    assert dialog.redetect_requested is True
     assert dialog.result() == QDialog.Accepted
+
+
+# --------------------------------------------------------------------- #
+# Wall checkbox defaults follow the shared rebuild predicate
+# --------------------------------------------------------------------- #
+def _features_with_wall(arc_deg):
+    from dataclasses import replace as dreplace
+
+    wall = dreplace(_hole(9.98, 10.0, through=False, depth=5.0), concave=False, arc_deg=arc_deg)
+    fs = _features()
+    return dreplace(fs, holes=[*fs.holes, wall])
+
+
+def test_partial_wall_defaults_unchecked_full_wall_checked(qapp):
+    from src.gui.review_dialog import FeatureReviewDialog
+    from src.reconstruct import DetectOptions, SnapList
+
+    partial = FeatureReviewDialog(
+        _features_with_wall(180.0), SnapList.default(), DetectOptions()
+    )
+    full = FeatureReviewDialog(
+        _features_with_wall(350.0), SnapList.default(), DetectOptions()
+    )
+    # Row 2 is the convex wall: below the threshold it starts unticked,
+    # at/above it ticked — the same predicate cad_build applies.
+    assert partial.table.cellWidget(2, 4).isChecked() is False
+    assert full.table.cellWidget(2, 4).isChecked() is True
+
+
+# --------------------------------------------------------------------- #
+# QtFeatureReviewer: dialog outcome -> session decision
+# --------------------------------------------------------------------- #
+def _reviewer():
+    from src.gui.review_dialog import QtFeatureReviewer
+
+    return QtFeatureReviewer()
+
+
+def _run_review(qapp, monkeypatch, features=None, exec_side_effect=None):
+    """Drive QtFeatureReviewer with a scripted dialog interaction."""
+    from src.reconstruct import DetectOptions, SnapList
+
+    def fake_exec(dialog_self):
+        if exec_side_effect is not None:
+            exec_side_effect(dialog_self)
+        return dialog_self.result()  # real Qt state set by accept()/reject()
+
+    monkeypatch.setattr(
+        "src.gui.review_dialog.FeatureReviewDialog.exec_", fake_exec
+    )
+    features = features or _features()
+    decision = _reviewer().review(
+        features,
+        SnapList.default(),
+        DetectOptions(plane_distance=0.2, cylinder_distance=0.2),
+    )
+    return decision
+
+
+def _accept(dialog_self):
+    dialog_self.accept()
+
+
+def _reject(dialog_self):
+    dialog_self.reject()
+
+
+def test_reviewer_reject_maps_to_cancel(qapp, monkeypatch):
+    from src.reconstruct_session import Cancel
+
+    decision = _run_review(qapp, monkeypatch, exec_side_effect=_reject)
+    assert isinstance(decision, Cancel)
+
+
+def test_reviewer_accept_maps_approved_feature_set(qapp, monkeypatch):
+    from src.reconstruct_session import Accept
+
+    def edit_then_accept(dialog_self):
+        dialog_self.table.cellWidget(0, 2).setCurrentText("5.5")  # override
+        dialog_self.table.cellWidget(1, 4).setChecked(False)  # drop blind hole
+        _accept(dialog_self)
+
+    decision = _run_review(qapp, monkeypatch, exec_side_effect=edit_then_accept)
+    assert isinstance(decision, Accept)
+    assert len(decision.features.holes) == 1
+    assert decision.features.holes[0].diameter == pytest.approx(5.5)
+
+
+def test_reviewer_redetect_carries_opts_and_snap(qapp, monkeypatch):
+    from src.reconstruct_session import Redetect
+
+    def redetect(dialog_self):
+        dialog_self.plane_spin.setValue(0.35)
+        dialog_self.snap_edit.setPlainText("6.25\n8.0")
+        dialog_self.redetect_button.click()  # Re-detect accepts the dialog
+
+    decision = _run_review(qapp, monkeypatch, exec_side_effect=redetect)
+    assert isinstance(decision, Redetect)
+    assert decision.opts.plane_distance == pytest.approx(0.35)
+    assert decision.snap.hole_diameters == (6.25, 8.0)
+
+
+def test_reviewer_invalid_snap_list_yields_none_and_warns(qapp, monkeypatch):
+    from src.reconstruct_session import Redetect
+
+    warnings = []
+    monkeypatch.setattr(
+        QMessageBox, "warning",
+        staticmethod(lambda parent, title, text: warnings.append(text)),
+    )
+
+    def redetect_with_bad_snap(dialog_self):
+        dialog_self.snap_edit.setPlainText("not-a-number")
+        dialog_self.redetect_button.click()
+
+    decision = _run_review(qapp, monkeypatch, exec_side_effect=redetect_with_bad_snap)
+    assert isinstance(decision, Redetect)
+    assert decision.snap is None  # session policy: keep the previous list
+    assert warnings and "Keeping the previous list" in warnings[0]
 
 
 # --------------------------------------------------------------------- #
@@ -199,7 +317,8 @@ def test_window_redetect_loop_uses_edited_settings(qapp, monkeypatch, tmp_path):
         calls.append((snap, opts))
         return real_detect(verts_, faces_, snap=snap, opts=opts)
 
-    monkeypatch.setattr(reconstruct, "detect_features", spy)
+    # The session holds its own reference; patch where it looks it up.
+    monkeypatch.setattr("src.reconstruct_session.detect_features", spy)
 
     from PyQt5.QtWidgets import QWidget
 
@@ -221,7 +340,7 @@ def test_window_redetect_loop_uses_edited_settings(qapp, monkeypatch, tmp_path):
         if len(seen) == 1:
             dialog_self.plane_spin.setValue(0.3)
             dialog_self.snap_edit.setPlainText("2.0\n6.25\n8.0")
-            dialog_self.redetect_requested = True
+            dialog_self.redetect_button.click()  # first pass asks for a re-detect
         return QDialog.Accepted
 
     monkeypatch.setattr(

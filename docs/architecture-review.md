@@ -9,7 +9,7 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 
 | # | Candidate | Strength | Status |
 |---|-----------|----------|--------|
-| 1 | Lift the reconstruct workflow out of the Qt slot | Strong | **Selected — design settled, build pending** |
+| 1 | Lift the reconstruct workflow out of the Qt slot | Strong | **Done — built 2026-11-29** |
 | 2 | Reshape the MeshViewer facade | Strong | Open |
 | 3 | Name the OCP kernel behind step_ops' privates | Strong | Open |
 | 4 | Give SceneObject behaviour, not a dict | Strong | Open |
@@ -22,7 +22,7 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 
 ---
 
-## Candidate 1 — Lift the reconstruct workflow out of the Qt slot ✅ Selected · design settled 2026-11-29
+## Candidate 1 — Lift the reconstruct workflow out of the Qt slot ✅ Built 2026-11-29 (design settled same day)
 
 **Settled design** (grilling rounds 1–2; terms live in `GLOSSARY.md`):
 
@@ -36,12 +36,18 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 
 **Build steps:**
 
-- [ ] Create `src/reconstruct_session.py`: Reviewer Protocol, decision + result dataclasses, session loop, `SCAN_DEFAULTS`, `normalize_step_path`
-- [ ] `cad_build`: export `wall_worth_rebuilding(hole)`; add `reviewed: bool = False` to `features_to_step`, retire the magic-0.0 call pattern
-- [ ] `review_dialog`: add `QtFeatureReviewer` adapter; privatize `redetect_requested`; checkbox default uses the shared predicate
-- [ ] Shrink `window.reconstruct_active_cad` to: gather input → run session → map result (save dialog + build on Completed)
-- [ ] New `tests/test_reconstruct_session.py`: scripted fake Reviewers — accept-first, redetect-once-then-accept, cancel, invalid-snap-list recovery, detection-failure → Failed
-- [ ] Follow-up tick: migrate `test_review_dialog.py` off privates (`dialog._combos[0]`, `dialog._uses[1]`)
+- [x] Create `src/reconstruct_session.py`: Reviewer Protocol, decision + result dataclasses, session loop, `SCAN_DEFAULTS`, `normalize_step_path`
+- [x] `cad_build`: export `wall_worth_rebuilding(hole)`; add `reviewed: bool = False` to `features_to_step`, retire the magic-0.0 call pattern
+- [x] `review_dialog`: add `QtFeatureReviewer` adapter; privatize `redetect_requested`; checkbox default uses the shared predicate
+- [x] Shrink `window.reconstruct_active_cad` to: gather input → run session → map result (save dialog + build on Completed)
+- [x] New `tests/test_reconstruct_session.py`: scripted fake Reviewers — accept-first, redetect-once-then-accept, cancel, invalid-snap-list recovery, detection-failure → Failed
+- [x] Follow-up tick: migrate `test_review_dialog.py` off privates (`dialog._combos[0]`, `dialog._uses[1]`) — now via public `table.cellWidget(row, col)`
+
+**Build notes (2026-11-29):**
+
+- The snap-list `ValueError` → `Redetect(snap=None)` translation lives in `QtFeatureReviewer`, not the session loop: frozen decisions cannot carry an exception across the seam. The *keep-previous* decision itself stays session policy (`snap=None` means "carry the last list forward").
+- `normalize_step_path` is also reused by the mesh STEP export (`_export_step_dialog`) — same suffix rule, one owner.
+- `src.reconstruct_session` joined the strict-mypy tier in `pyproject.toml` (consistent with the other pure modules).
 
 **Files:** `src/gui/window.py:536–592` · `src/cad_build.py:42` · `src/gui/review_dialog.py:78, 131, 206–249`
 

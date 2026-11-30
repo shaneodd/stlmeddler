@@ -44,6 +44,18 @@ _FLOOR_EPS = 0.005  # overshoot past a blind hole floor for a clean cut
 _PLANE_SAFE_EPS = 1.0  # a hull-bound plane may trail the farthest point by this
 
 
+def wall_worth_rebuilding(hole: DetectedHole) -> bool:
+    """Whether a detection earns a cylindrical rebuild (the wall threshold).
+
+    Concave holes always; convex outer walls only when their sweep spans at
+    least :data:`CONVEX_ARC_MIN_DEG` -- below it the planar base already
+    bounds the feature. Single source for this policy: the review dialog's
+    checkbox default consults it, and :func:`features_to_step` applies it to
+    every build that is not a reviewed build.
+    """
+    return hole.concave or hole.arc_deg >= CONVEX_ARC_MIN_DEG
+
+
 @dataclass(frozen=True)
 class BuildResult:
     """Summary of a features -> STEP rebuild; see :func:`features_to_step`."""
@@ -234,7 +246,7 @@ def features_to_step(
     path: str,
     verts: np.ndarray | None = None,
     margin: float = 1.0,
-    convex_arc_min: float = CONVEX_ARC_MIN_DEG,
+    reviewed: bool = False,
     verify: bool = True,
 ) -> BuildResult:
     """Build a kernel-native STEP file from a detected feature set.
@@ -246,8 +258,9 @@ def features_to_step(
             convex hull (faithful to non-prismatic outlines) instead of the
             bounding box.
         margin: Overshoot (mm) with which through cuts clear the part.
-        convex_arc_min: Minimum angular span (deg) for a convex detection to
-            rebuild the outer wall as a nominal cylinder.
+        reviewed: Reviewed build -- the feature set came from a human reviewer
+            whose selection already judged every wall, so the wall rebuild
+            threshold is not re-applied and every hole present is built.
         verify: Re-read the written file and count the solids found there.
 
     Returns:
@@ -269,7 +282,7 @@ def features_to_step(
     holes_cut = 0
     walls = 0
     for hole in features.holes:
-        if not hole.concave and hole.arc_deg < convex_arc_min:
+        if not reviewed and not wall_worth_rebuilding(hole):
             continue  # partial outer arc: the planar base already bounds it
         cyl = _hole_cylinder(hole, lo, hi, margin, ocp)
         if cyl is None:

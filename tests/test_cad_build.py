@@ -115,6 +115,63 @@ def test_round_bar_wall_rebuilt(tmp_path, ocp_available):
 
 
 # --------------------------------------------------------------------- #
+# Wall rebuild threshold (single-sourced predicate)
+# --------------------------------------------------------------------- #
+def _wall(arc_deg, *, concave=False):
+    from dataclasses import replace as dreplace
+
+    from src.reconstruct import DetectedHole
+
+    template = DetectedHole(
+        center=(0.0, 0.0, 0.0),
+        axis=(0.0, 0.0, 1.0),
+        raw_diameter=8.0,
+        diameter=8.0,
+        depth=5.0,
+        is_through=False,
+        concave=False,
+        inlier_fraction=0.9,
+        arc_deg=355.0,
+    )
+    return dreplace(template, arc_deg=arc_deg, concave=concave)
+
+
+def test_wall_worth_rebuilding_predicate():
+    from src.cad_build import wall_worth_rebuilding
+
+    # Concave holes are always rebuilt, whatever their arc.
+    assert wall_worth_rebuilding(_wall(40.0, concave=True))
+    # Convex outer walls need the full 270 deg sweep; below it they're dropped.
+    assert wall_worth_rebuilding(_wall(355.0))
+    assert wall_worth_rebuilding(_wall(270.0))  # threshold is inclusive
+    assert not wall_worth_rebuilding(_wall(90.0))
+
+
+def test_reviewed_build_keeps_sub_threshold_wall(tmp_path, ocp_available):
+    """A reviewed build trusts the reviewer: partial walls are NOT re-dropped."""
+    from dataclasses import replace
+
+    from src.cad_build import features_to_step
+    from src.reconstruct import detect_features
+
+    bar = trimesh.creation.cylinder(radius=10.0, height=30.0, sections=48)
+    features = detect_features(bar.vertices, bar.faces)
+    # Simulate a reviewer keeping a wall detection that spans only half a turn.
+    partial = replace(features, holes=[replace(h, arc_deg=180.0) for h in features.holes])
+
+    without_review = features_to_step(
+        partial, str(tmp_path / "dropped.step"), verts=bar.vertices
+    )
+    assert without_review.walls_rebuilt == 0  # threshold drops the 180 deg wall
+
+    reviewed = features_to_step(
+        partial, str(tmp_path / "kept.step"), verts=bar.vertices, reviewed=True
+    )
+    assert reviewed.walls_rebuilt == 1  # reviewer's selection stands
+    assert reviewed.watertight
+
+
+# --------------------------------------------------------------------- #
 # Robustness
 # --------------------------------------------------------------------- #
 def test_rejects_non_step_extension(tmp_path, ocp_available):

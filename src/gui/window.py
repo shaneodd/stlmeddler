@@ -13,7 +13,6 @@ import numpy as np
 from PyQt5.QtWidgets import (
     QAction,
     QCheckBox,
-    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QGridLayout,
@@ -512,8 +511,9 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        if not path.lower().endswith((".step", ".stp")):
-            path += ".step"
+        from src.reconstruct_session import normalize_step_path
+
+        path = normalize_step_path(path)
         try:
             from src.step_ops import mesh_to_step
 
@@ -541,52 +541,44 @@ class MainWindow(QMainWindow):
             return
         obj = self.viewer.get_objects()[index]
         verts = self.viewer.transformed_vertices(index)
-        from src.gui.review_dialog import FeatureReviewDialog
-        from src.reconstruct import DetectOptions, SnapList, detect_features
 
-        # Slightly looser tolerances than the defaults: scans rarely sit
-        # perfectly on their nominal geometry; the dialog exposes both knobs.
-        opts = DetectOptions(plane_distance=0.2, cylinder_distance=0.2)
-        snap = SnapList.default()
-        while True:
-            try:
-                features = detect_features(verts, obj["tris"], snap=snap, opts=opts)
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"Feature detection failed: {e}")
-                return
+        # The session owns the detect -> review loop and its policy; this slot
+        # only gathers input, shows dialogs, and builds on acceptance.
+        from src.gui.review_dialog import QtFeatureReviewer
+        from src.reconstruct_session import (
+            Cancelled,
+            Failed,
+            normalize_step_path,
+            run_reconstruction_session,
+        )
 
-            dialog = FeatureReviewDialog(features, snap, opts, self)
-            if dialog.exec_() != QDialog.Accepted:
-                return
-            if dialog.redetect_requested:
-                opts = dialog.detect_options()
-                try:
-                    snap = dialog.snap_list()
-                except ValueError as e:
-                    QMessageBox.warning(
-                        self, "Invalid snap list", f"{e}\nKeeping the previous list."
-                    )
-                continue
-            features = dialog.feature_set()
-            break
+        result = run_reconstruction_session(verts, obj["tris"], QtFeatureReviewer(self))
+        if isinstance(result, Cancelled):
+            return
+        if isinstance(result, Failed):
+            QMessageBox.critical(
+                self, "Error", f"Feature detection failed: {result.reason}"
+            )
+            return
 
         path, _ = QFileDialog.getSaveFileName(
             self, "Reconstruct CAD as STEP", "", "STEP Files (*.step *.stp)"
         )
         if not path:
             return
-        if not path.lower().endswith((".step", ".stp")):
-            path += ".step"
         try:
             from src.cad_build import features_to_step
 
-            # The dialog already dropped/unselected partial walls it rejected.
-            result = features_to_step(features, path, verts=verts, convex_arc_min=0.0)
+            # Reviewed build: the reviewer already dropped or ticked every
+            # partial wall, so the rebuild threshold must not re-apply.
+            built = features_to_step(
+                result.features, normalize_step_path(path), verts=verts, reviewed=True
+            )
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to build STEP: {e}")
             return
         QMessageBox.information(
-            self, "Reconstruct CAD", f"STEP written to {result.path}\n{result.summary}"
+            self, "Reconstruct CAD", f"STEP written to {built.path}\n{built.summary}"
         )
 
     # ------------------------------------------------------------------ #
