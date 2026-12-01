@@ -13,8 +13,8 @@ stage and constructs a kernel-native solid instead of a faceted scan:
   rims or bar stock) intersect the base with a nominal cylinder, restoring a
   true revolved profile.
 
-The heavy Open Cascade bindings are shared with :mod:`src.step_ops` and loaded
-lazily, so importing this module stays cheap.
+The heavy Open Cascade bindings live behind the named OCP kernel
+(:mod:`src.ocp_kernel`), loaded lazily, so importing this module stays cheap.
 """
 
 from __future__ import annotations
@@ -23,21 +23,23 @@ import math
 from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 
-from .reconstruct import DetectedHole, FeatureSet
-from .step_ops import (
-    _build_shape,
-    _count_subshapes,
-    _is_valid,
-    _load_ocp,
-    _read_step,
-    _shape_volume,
-    _write_step,
+from .ocp_kernel import (
+    OcpBindings,
+    bindings,
+    count_subshapes,
+    is_valid,
+    read_step,
+    solid_from_triangles,
+    write_step,
 )
+from .ocp_kernel import (
+    volume as shape_volume,
+)
+from .reconstruct import DetectedHole, FeatureSet
 
 CONVEX_ARC_MIN_DEG = 270.0  # full round outer wall worth rebuilding as cylinder
 _FLOOR_EPS = 0.005  # overshoot past a blind hole floor for a clean cut
@@ -91,7 +93,7 @@ def _bbox_corners(lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
     return np.array(list(product(*zip(lo, hi, strict=True))))
 
 
-def _rotation_z_to(normal: np.ndarray, ocp: SimpleNamespace) -> Any:
+def _rotation_z_to(normal: np.ndarray, ocp: OcpBindings) -> Any:
     """Rotation taking +Z onto ``normal`` (gp_Quaternion chokes on 180 deg)."""
     trs = ocp.gp.gp_Trsf()
     dot = float(np.dot([0.0, 0.0, 1.0], normal))
@@ -114,7 +116,7 @@ def _rotation_z_to(normal: np.ndarray, ocp: SimpleNamespace) -> Any:
     return trs
 
 
-def _half_space(normal: np.ndarray, offset: float, diag: float, ocp: SimpleNamespace) -> Any:
+def _half_space(normal: np.ndarray, offset: float, diag: float, ocp: OcpBindings) -> Any:
     """A big box occupying the half-space ``normal . p <= offset``."""
     length = 10.0 * diag
     box = ocp.prim.BRepPrimAPI_MakeBox(
@@ -133,12 +135,12 @@ def _half_space(normal: np.ndarray, offset: float, diag: float, ocp: SimpleNames
     return ocp.builder.BRepBuilderAPI_Transform(box, combined).Shape()
 
 
-def _hull_solid(verts: np.ndarray, ocp: SimpleNamespace) -> Any:
+def _hull_solid(verts: np.ndarray, ocp: OcpBindings) -> Any:
     """Kernel solid bounded by the mesh's convex hull."""
     import trimesh
 
     hull = trimesh.convex.convex_hull(np.asarray(verts, dtype=float))
-    shape, _shells, solids, closed = _build_shape(
+    shape, _shells, solids, closed = solid_from_triangles(
         np.asarray(hull.vertices), np.asarray(hull.faces), 1e-4, ocp
     )
     if not closed or solids < 1:
@@ -147,7 +149,7 @@ def _hull_solid(verts: np.ndarray, ocp: SimpleNamespace) -> Any:
 
 
 def _base_solid(
-    features: FeatureSet, ocp: SimpleNamespace, verts: np.ndarray | None = None
+    features: FeatureSet, ocp: OcpBindings, verts: np.ndarray | None = None
 ) -> tuple[Any, str]:
     """Convex hull intersected with the detected planes, with fallbacks.
 
@@ -176,7 +178,7 @@ def _base_solid(
         for normal, offset in safe:
             op = ocp.algo.BRepAlgoAPI_Common(solid, _half_space(normal, offset, diag, ocp))
             solid = op.Shape()  # IsDone unreliable in this binding; validate below
-        if not _is_valid(solid, ocp) or _shape_volume(solid, ocp) <= 0.0:
+        if not is_valid(solid, ocp) or shape_volume(solid, ocp) <= 0.0:
             raise _Fallback
         return solid
 
@@ -203,7 +205,7 @@ def _hole_cylinder(
     lo: np.ndarray,
     hi: np.ndarray,
     margin: float,
-    ocp: SimpleNamespace,
+    ocp: OcpBindings,
 ) -> Any | None:
     """Nominal cylinder spanning the correct axial range for this hole."""
     axis = np.asarray(hole.axis, dtype=float)
@@ -270,7 +272,7 @@ def features_to_step(
         ValueError: On a non-STEP output extension.
         RuntimeError: When cadquery-ocp is missing or the write fails.
     """
-    ocp = _load_ocp()
+    ocp = bindings()
     out = Path(path)
     if out.suffix.lower() not in (".step", ".stp"):
         raise ValueError(f"Output path must end in .step or .stp, got {out.suffix!r}")
@@ -297,7 +299,7 @@ def features_to_step(
             candidate = op.Shape()
         except Exception:
             continue
-        if not _is_valid(candidate, ocp) or _shape_volume(candidate, ocp) <= 0.0:
+        if not is_valid(candidate, ocp) or shape_volume(candidate, ocp) <= 0.0:
             continue  # boolean went wrong: keep the solid before this hole
         solid = candidate
         if hole.concave:
@@ -305,12 +307,12 @@ def features_to_step(
         else:
             walls += 1
 
-    valid = _is_valid(solid, ocp)
-    volume = _shape_volume(solid, ocp)
-    _write_step(solid, str(out), ocp)
+    valid = is_valid(solid, ocp)
+    volume = shape_volume(solid, ocp)
+    write_step(solid, str(out), ocp)
 
-    check_shape = _read_step(str(out), ocp) if verify else solid
-    solids = _count_subshapes(check_shape, ocp, ocp.topabs.TopAbs_ShapeEnum.TopAbs_SOLID)
+    check_shape = read_step(str(out), ocp) if verify else solid
+    solids = count_subshapes(check_shape, ocp, ocp.topabs.TopAbs_ShapeEnum.TopAbs_SOLID)
     watertight = valid and solids >= 1 and volume > 0.0
 
     return BuildResult(

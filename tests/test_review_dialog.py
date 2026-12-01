@@ -295,10 +295,10 @@ def test_reviewer_invalid_snap_list_yields_none_and_warns(qapp, monkeypatch):
 def test_window_redetect_loop_uses_edited_settings(qapp, monkeypatch, tmp_path):
     trimesh = pytest.importorskip("trimesh")
     pytest.importorskip("open3d")
-    from src.step_ops import _load_ocp
+    from src.ocp_kernel import bindings
 
     try:
-        _load_ocp()
+        bindings()
     except RuntimeError as e:  # pragma: no cover - env without cadquery-ocp
         pytest.skip(str(e))
 
