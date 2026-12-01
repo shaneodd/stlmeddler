@@ -11,7 +11,7 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 |---|-----------|----------|--------|
 | 1 | Lift the reconstruct workflow out of the Qt slot | Strong | **Done — built 2026-11-29** |
 | 2 | Reshape the MeshViewer facade | Strong | Open |
-| 3 | Name the OCP kernel behind step_ops' privates | Strong | Open |
+| 3 | Name the OCP kernel behind step_ops' privates | Strong | **Design settled — 2026-11-30** |
 | 4 | Give SceneObject behaviour, not a dict | Strong | Open |
 | 5 | Narrow the review dialog to a decision | Worth exploring | Folds into #1 |
 | 6 | Split mesh_ops: three contracts, one name | Worth exploring | Open |
@@ -75,13 +75,38 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 
 ---
 
-## Candidate 3 — Name the OCP kernel behind step_ops' privates
+## Candidate 3 — Name the OCP kernel behind step_ops' privates 📐 Design settled 2026-11-30
 
-- [ ] Promote `_build_shape, _count_subshapes, _is_valid, _load_ocp, _read_step, _shape_volume, _write_step` (imported by `cad_build.py:32–40`) into a named kernel module
-- [ ] Kernel interface sketch: *triangles → validated solid*; *write shape + verify by re-read → counts/volume*
-- [ ] Collapse the duplicated "IsDone lies in this binding — validate by use" workaround (`cad_build.py:161, 219–221, ~283`) into one kernel call site
-- [ ] Write→re-read→count-solids ritual written once (today twice: `features_to_step` tail vs `step_ops.py:437–452`)
-- [ ] `mesh_to_step` and `features_to_step` become thin builders over the kernel; zero private cross-module imports
+**Settled design** (grilling rounds 1–3; term **OCP kernel** added to `GLOSSARY.md`):
+
+- **Module**: new `src/ocp_kernel.py`, deep interface — verbs with the traps buried, plus one escape hatch. Dependency direction `step_ops → ocp_kernel ← cad_build`; zero private cross-module imports. No back-compat shim in `step_ops`: the three test `_load_ocp` probe imports move to the kernel.
+- **Public interface** (nothing else crosses the seam; verbs call `bindings()` themselves — the `(shape, ocp)` threading dies):
+
+  | Verb | Buries |
+  |---|---|
+  | `bindings() -> OcpBindings` | cached `_load_ocp`; RuntimeError when cadquery-ocp missing; escape hatch for trap-free mechanism (MakeBox, gp math/half-space transforms, `Bnd_Box`) |
+  | `solid_from_triangles(verts, faces, tolerance) -> BuiltSolid(shape, shells, solids, closed)` | `_build_shape` + sewing/solid-build folklore |
+  | `cut(a, b) / common(a, b) -> Shape \| None` | the IsDone trap: build → guarded `.Shape()` → valid → volume > 0 |
+  | `try_cylinder(point, dir, radius, height) -> Shape \| None` | MakeCylinder variant of the same trap |
+  | `is_valid(shape)` / `volume(shape)` | descend-to-subshapes validity trick; both builders report them |
+  | `describe(shape) -> ShapeCounts(solids, shells, faces)` | explorer-counting loop (verify + `step_info`) |
+  | `read_step(path)` / `write_step(shape, path)` / `write_and_verify(shape, path) -> WrittenShape` | `_quiet_native_stdout`; two write verbs instead of a verify flag |
+
+- **Kernel-internal** (not exported): `_compound`, `_shell_is_closed`, `_quiet_native_stdout`.
+- **Contract**: validation is kernel mechanism; recovery policy (keep previous solid, bbox fallback, skip hole) stays with the caller. `_base_solid`'s intersect chain adopts per-step `common()` validation — fail-fast replaces today's end-of-chain check and fixes its unguarded `.Shape()` (`cad_build.py:178`); since Common shrinks volume monotonically, no recoverable result is lost.
+- **Ownership**: mesh preprocessing stays out of the kernel — `_clean_mesh`/`_decimate`/`_validate_arrays` in `step_ops`, convex hull in `cad_build._hull_solid`. `step_ops`' public API (`mesh_to_step`, `step_info`) keeps byte-identical signatures as a kernel client.
+- **#8 weave-in (minimal)**: `BuildResult.holes_skipped: tuple[str, ...]` with reasons ("boolean rejected by kernel", "zero radius"), mentioned in `summary`. GUI error dialect deferred to a dedicated #8 pass.
+- **Typing**: `src.ocp_kernel` joins the strict-mypy tier; `OcpBindings` stays loosely typed — the honest escape-hatch boundary.
+- **Staging**: two commits — pure move (suite green, only probe-import edits), then deepen-to-verbs.
+
+**Build steps:**
+
+- [ ] Pure-move commit: create `src/ocp_kernel.py` with the seven promoted functions (+ `_compound`, `_shell_is_closed`, `_quiet_native_stdout`) renamed public; `step_ops` and `cad_build` import it; update the three test probe imports; full suite green with zero behavior edits
+- [ ] Deepen commit: verbs per inventory (`BuiltSolid`, `ShapeCounts`, `WrittenShape`); `cut`/`common`/`try_cylinder` validation contract; `write_and_verify` used by both builders; `describe` used by `step_info`; `(shape, ocp)` threading removed
+- [ ] Collapse the three IsDone sites in `cad_build` onto kernel verbs; per-step validation in `_base_solid`'s chain
+- [ ] `BuildResult.holes_skipped` reasons + summary mention (#8 weave-in)
+- [ ] New `tests/test_ocp_kernel.py` at the settled seams: closed cube → `BuiltSolid(solids=1, closed=True)` / open patch → `closed=False`; `cut`/`common` None paths on rejected booleans; `write_and_verify` round-trip counts; `try_cylinder` degenerate radius — plus `holes_skipped` through `features_to_step`
+- [ ] `GLOSSARY.md` OCP kernel term ✅ (settled with design); add `src.ocp_kernel` to the strict-mypy tier in `pyproject.toml`
 
 **Files:** `src/cad_build.py:32–40, 129, 161, 219–221, 264–300` · `src/step_ops.py:427–458`
 

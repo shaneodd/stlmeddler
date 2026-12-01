@@ -27,3 +27,7 @@ _Avoid_: arc policy, convex_arc_min (implementation name only)
 **Reviewed build**:
 A build from an accepted feature set that does not re-apply the wall rebuild threshold — selection was already judged by the reviewer.
 _Avoid_: raw build, unreviewed build
+
+**OCP kernel**:
+The named module (`src/ocp_kernel.py`) wrapping the Open Cascade bindings: validated booleans and primitives, mesh-to-solid construction, and STEP read/write with re-read verification. Kernel folklore — IsDone traps, validate-by-use, the write→re-read ritual — lives here once; callers cannot use a trap wrongly.
+_Avoid_: step helpers, the privates
