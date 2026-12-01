@@ -28,12 +28,14 @@ from typing import Any
 import numpy as np
 
 from .ocp_kernel import (
-    OcpBindings,
     bindings,
-    count_subshapes,
+    common,
+    cut,
+    describe,
     is_valid,
-    read_step,
     solid_from_triangles,
+    try_cylinder,
+    write_and_verify,
     write_step,
 )
 from .ocp_kernel import (
@@ -70,6 +72,7 @@ class BuildResult:
     valid: bool
     watertight: bool
     volume: float
+    holes_skipped: tuple[str, ...] = ()  # why a hole was not built, per hole
 
     @property
     def summary(self) -> str:
@@ -82,6 +85,9 @@ class BuildResult:
         ]
         if not self.valid:
             parts.append("warning: kernel flagged the shape as invalid")
+        if self.holes_skipped:
+            reasons = "; ".join(self.holes_skipped)
+            parts.append(f"{len(self.holes_skipped)} hole(s) skipped ({reasons})")
         return ", ".join(parts)
 
 
@@ -93,9 +99,10 @@ def _bbox_corners(lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
     return np.array(list(product(*zip(lo, hi, strict=True))))
 
 
-def _rotation_z_to(normal: np.ndarray, ocp: OcpBindings) -> Any:
+def _rotation_z_to(normal: np.ndarray) -> Any:
     """Rotation taking +Z onto ``normal`` (gp_Quaternion chokes on 180 deg)."""
-    trs = ocp.gp.gp_Trsf()
+    gp = bindings().gp
+    trs = gp.gp_Trsf()
     dot = float(np.dot([0.0, 0.0, 1.0], normal))
     if dot < -0.9999:
         perp = np.cross([0.0, 0.0, 1.0], [1.0, 0.0, 0.0])
@@ -103,21 +110,20 @@ def _rotation_z_to(normal: np.ndarray, ocp: OcpBindings) -> Any:
             perp = np.cross([0.0, 0.0, 1.0], [0.0, 1.0, 0.0])
         perp = perp / np.linalg.norm(perp)
         trs.SetRotation(
-            ocp.gp.gp_Ax1(
-                ocp.gp.gp_Pnt(0.0, 0.0, 0.0),
-                ocp.gp.gp_Dir(float(perp[0]), float(perp[1]), float(perp[2])),
+            gp.gp_Ax1(
+                gp.gp_Pnt(0.0, 0.0, 0.0),
+                gp.gp_Dir(float(perp[0]), float(perp[1]), float(perp[2])),
             ),
             math.pi,
         )
     elif dot < 0.9999:
-        trs.SetRotation(
-            ocp.gp.gp_Quaternion(ocp.gp.gp_Vec(0.0, 0.0, 1.0), ocp.gp.gp_Vec(*normal))
-        )
+        trs.SetRotation(gp.gp_Quaternion(gp.gp_Vec(0.0, 0.0, 1.0), gp.gp_Vec(*normal)))
     return trs
 
 
-def _half_space(normal: np.ndarray, offset: float, diag: float, ocp: OcpBindings) -> Any:
+def _half_space(normal: np.ndarray, offset: float, diag: float) -> Any:
     """A big box occupying the half-space ``normal . p <= offset``."""
+    ocp = bindings()
     length = 10.0 * diag
     box = ocp.prim.BRepPrimAPI_MakeBox(
         ocp.gp.gp_Pnt(-length, -length, -2.0 * length),
@@ -131,25 +137,23 @@ def _half_space(normal: np.ndarray, offset: float, diag: float, ocp: OcpBindings
             float(offset * normal[2]),
         )
     )
-    combined = move.Multiplied(_rotation_z_to(normal, ocp))
+    combined = move.Multiplied(_rotation_z_to(normal))
     return ocp.builder.BRepBuilderAPI_Transform(box, combined).Shape()
 
 
-def _hull_solid(verts: np.ndarray, ocp: OcpBindings) -> Any:
+def _hull_solid(verts: np.ndarray) -> Any:
     """Kernel solid bounded by the mesh's convex hull."""
     import trimesh
 
     hull = trimesh.convex.convex_hull(np.asarray(verts, dtype=float))
-    shape, _shells, solids, closed = solid_from_triangles(
-        np.asarray(hull.vertices), np.asarray(hull.faces), 1e-4, ocp
-    )
-    if not closed or solids < 1:
+    built = solid_from_triangles(np.asarray(hull.vertices), np.asarray(hull.faces), 1e-4)
+    if not built.closed or built.solids < 1:
         raise _Fallback
-    return shape
+    return built.shape
 
 
 def _base_solid(
-    features: FeatureSet, ocp: OcpBindings, verts: np.ndarray | None = None
+    features: FeatureSet, verts: np.ndarray | None = None
 ) -> tuple[Any, str]:
     """Convex hull intersected with the detected planes, with fallbacks.
 
@@ -174,14 +178,21 @@ def _base_solid(
             safe.append((normal, offset))
 
     def intersect(start: Any) -> Any:
+        # The start solid must itself be sound (the old end-of-chain check
+        # covered a zero-plane chain; per-step validation below does not).
+        if not is_valid(start) or shape_volume(start) <= 0.0:
+            raise _Fallback
+        # Fail-fast per slice: Common only shrinks volume, so a step the
+        # kernel rejects dooms the rest of the chain — recover upstream.
         solid = start
         for normal, offset in safe:
-            op = ocp.algo.BRepAlgoAPI_Common(solid, _half_space(normal, offset, diag, ocp))
-            solid = op.Shape()  # IsDone unreliable in this binding; validate below
-        if not is_valid(solid, ocp) or shape_volume(solid, ocp) <= 0.0:
-            raise _Fallback
+            sliced = common(solid, _half_space(normal, offset, diag))
+            if sliced is None:
+                raise _Fallback
+            solid = sliced
         return solid
 
+    ocp = bindings()  # escape hatch: the bbox box has no kernel verb
     bbox_box = ocp.prim.BRepPrimAPI_MakeBox(
         ocp.gp.gp_Pnt(float(lo[0]), float(lo[1]), float(lo[2])),
         ocp.gp.gp_Pnt(float(hi[0]), float(hi[1]), float(hi[2])),
@@ -189,7 +200,7 @@ def _base_solid(
 
     if verts is not None and len(verts):
         try:
-            return intersect(_hull_solid(verts, ocp)), ("hull+planes" if safe else "hull")
+            return intersect(_hull_solid(verts)), ("hull+planes" if safe else "hull")
         except _Fallback:
             pass
     if safe:
@@ -200,18 +211,21 @@ def _base_solid(
     return bbox_box, "bbox"
 
 
+def _effective_diameter(hole: DetectedHole) -> float:
+    """Nominal diameter when snapped, else the raw measurement."""
+    return float(hole.diameter if hole.diameter is not None else hole.raw_diameter)
+
+
 def _hole_cylinder(
     hole: DetectedHole,
     lo: np.ndarray,
     hi: np.ndarray,
     margin: float,
-    ocp: OcpBindings,
 ) -> Any | None:
     """Nominal cylinder spanning the correct axial range for this hole."""
     axis = np.asarray(hole.axis, dtype=float)
     center = np.asarray(hole.center, dtype=float)
-    diameter = hole.diameter if hole.diameter is not None else hole.raw_diameter
-    radius = float(diameter) / 2.0
+    radius = _effective_diameter(hole) / 2.0
     if radius <= 0.0:
         return None
 
@@ -231,16 +245,7 @@ def _hole_cylinder(
         start, end = t_min - margin, t_max + margin
 
     base_point = q + axis * start
-    ax2 = ocp.gp.gp_Ax2(
-        ocp.gp.gp_Pnt(float(base_point[0]), float(base_point[1]), float(base_point[2])),
-        ocp.gp.gp_Dir(float(axis[0]), float(axis[1]), float(axis[2])),
-    )
-    try:
-        # IsDone lies False in this binding even when Shape() is a good
-        # cylinder (same trap as MakeSolid); validate by use instead.
-        return ocp.prim.BRepPrimAPI_MakeCylinder(ax2, radius, end - start).Shape()
-    except Exception:
-        return None
+    return try_cylinder(base_point, axis, radius, end - start)
 
 
 def features_to_step(
@@ -266,53 +271,54 @@ def features_to_step(
         verify: Re-read the written file and count the solids found there.
 
     Returns:
-        :class:`BuildResult` describing the built solid.
+        :class:`BuildResult` describing the built solid; holes the kernel (or a
+        degenerate diameter) refused are listed in ``holes_skipped`` with the
+        reason, and mentioned in :attr:`BuildResult.summary`.
 
     Raises:
         ValueError: On a non-STEP output extension.
         RuntimeError: When cadquery-ocp is missing or the write fails.
     """
-    ocp = bindings()
     out = Path(path)
     if out.suffix.lower() not in (".step", ".stp"):
         raise ValueError(f"Output path must end in .step or .stp, got {out.suffix!r}")
 
     lo = np.asarray(features.bbox_min, dtype=float)
     hi = np.asarray(features.bbox_max, dtype=float)
-    solid, base = _base_solid(features, ocp, verts)
+    solid, base = _base_solid(features, verts)
 
     holes_cut = 0
     walls = 0
+    skipped: list[str] = []
     for hole in features.holes:
         if not reviewed and not wall_worth_rebuilding(hole):
             continue  # partial outer arc: the planar base already bounds it
-        cyl = _hole_cylinder(hole, lo, hi, margin, ocp)
+        cyl = _hole_cylinder(hole, lo, hi, margin)
         if cyl is None:
+            if _effective_diameter(hole) <= 0.0:
+                skipped.append("zero radius")
+            else:
+                skipped.append("cylinder rejected by kernel")
             continue
-        if hole.concave:
-            op = ocp.algo.BRepAlgoAPI_Cut(solid, cyl)
-        else:
-            op = ocp.algo.BRepAlgoAPI_Common(solid, cyl)
-        try:
-            # IsDone is unreliable in this binding; keep the result only when
-            # the kernel validates it and the volume stayed sane.
-            candidate = op.Shape()
-        except Exception:
+        candidate = cut(solid, cyl) if hole.concave else common(solid, cyl)
+        if candidate is None:
+            # Kernel rejected the boolean: keep the solid before this hole.
+            skipped.append("boolean rejected by kernel")
             continue
-        if not is_valid(candidate, ocp) or shape_volume(candidate, ocp) <= 0.0:
-            continue  # boolean went wrong: keep the solid before this hole
         solid = candidate
         if hole.concave:
             holes_cut += 1
         else:
             walls += 1
 
-    valid = is_valid(solid, ocp)
-    volume = shape_volume(solid, ocp)
-    write_step(solid, str(out), ocp)
-
-    check_shape = read_step(str(out), ocp) if verify else solid
-    solids = count_subshapes(check_shape, ocp, ocp.topabs.TopAbs_ShapeEnum.TopAbs_SOLID)
+    valid = is_valid(solid)
+    volume = shape_volume(solid)
+    if verify:
+        written = write_and_verify(solid, str(out))
+        solids = written.counts.solids
+    else:
+        write_step(solid, str(out))
+        solids = describe(solid).solids
     watertight = valid and solids >= 1 and volume > 0.0
 
     return BuildResult(
@@ -324,4 +330,5 @@ def features_to_step(
         valid=valid,
         watertight=watertight,
         volume=volume,
+        holes_skipped=tuple(skipped),
     )

@@ -26,10 +26,11 @@ import numpy as np
 
 from .ocp_kernel import (
     bindings,
-    count_subshapes,
+    describe,
     is_valid,
     read_step,
     solid_from_triangles,
+    write_and_verify,
     write_step,
 )
 from .ocp_kernel import (
@@ -152,7 +153,6 @@ def mesh_to_step(
         RuntimeError: When cadquery-ocp is missing or the write fails.
     """
     _validate_arrays(verts, faces)
-    ocp = bindings()
     out = Path(path)
     if out.suffix.lower() not in (".step", ".stp"):
         raise ValueError(f"Output path must end in .step or .stp, got {out.suffix!r}")
@@ -166,27 +166,21 @@ def mesh_to_step(
         wverts, wfaces = _decimate(wverts, wfaces, decimate_to)
         wverts, wfaces = _clean_mesh(wverts, wfaces)
 
-    shape, shells, solids, all_closed = solid_from_triangles(wverts, wfaces, tolerance, ocp)
-    valid = is_valid(shape, ocp)
-    volume = shape_volume(shape, ocp)
-
-    write_step(shape, str(out), ocp)
+    built = solid_from_triangles(wverts, wfaces, tolerance)
+    valid = is_valid(built.shape)
+    volume = shape_volume(built.shape)
 
     if verify:
-        reimported = read_step(str(out), ocp)
-        solids = count_subshapes(
-            reimported, ocp, ocp.topabs.TopAbs_ShapeEnum.TopAbs_SOLID
-        )
-        shells = count_subshapes(
-            reimported, ocp, ocp.topabs.TopAbs_ShapeEnum.TopAbs_SHELL
-        )
-        faces_written = count_subshapes(
-            reimported, ocp, ocp.topabs.TopAbs_ShapeEnum.TopAbs_FACE
-        )
+        written = write_and_verify(built.shape, str(out))
+        solids = written.counts.solids
+        shells = written.counts.shells
+        faces_written = written.counts.faces
     else:
+        write_step(built.shape, str(out))
+        solids, shells = built.solids, built.shells
         faces_written = len(wfaces)
 
-    watertight = all_closed and solids >= 1 and volume > 0.0
+    watertight = built.closed and solids >= 1 and volume > 0.0
     return StepExportResult(
         path=str(out),
         triangles_in=triangles_in,
@@ -202,24 +196,19 @@ def mesh_to_step(
 
 def step_info(path: str) -> StepInfo:
     """Inspect a STEP file: solid/shell/face counts, volume (mm3) and bounding box."""
-    ocp = bindings()
-    shape = read_step(str(path), ocp)
+    ocp = bindings()  # escape hatch: Bnd_Box has no kernel verb
+    shape = read_step(str(path))
 
     box = ocp.bndbox.Bnd_Box()
     ocp.bndlib.BRepBndLib.Add_s(shape, box)
+    counts = describe(shape)
 
     return StepInfo(
         path=str(path),
-        solids=count_subshapes(
-            shape, ocp, ocp.topabs.TopAbs_ShapeEnum.TopAbs_SOLID
-        ),
-        shells=count_subshapes(
-            shape, ocp, ocp.topabs.TopAbs_ShapeEnum.TopAbs_SHELL
-        ),
-        faces=count_subshapes(
-            shape, ocp, ocp.topabs.TopAbs_ShapeEnum.TopAbs_FACE
-        ),
-        volume=shape_volume(shape, ocp),
+        solids=counts.solids,
+        shells=counts.shells,
+        faces=counts.faces,
+        volume=shape_volume(shape),
         bbox_min=(float(box.GetXMin()), float(box.GetYMin()), float(box.GetZMin())),
         bbox_max=(float(box.GetXMax()), float(box.GetYMax()), float(box.GetZMax())),
     )

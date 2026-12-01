@@ -19,6 +19,7 @@ import functools
 import os
 import sys
 from collections.abc import Iterator
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
@@ -27,6 +28,37 @@ import numpy as np
 #: The Open Cascade module bundle. Deliberately loosely typed: this is the
 #: honest escape-hatch boundary, not a re-export of OCP's surface.
 OcpBindings = SimpleNamespace
+
+
+@dataclass(frozen=True)
+class BuiltSolid:
+    """Result of :func:`solid_from_triangles`: the sewn shape plus its fate.
+
+    ``closed`` is True only when every shell closed into a solid; an open
+    mesh still yields a usable surface shape, just not a watertight one.
+    """
+
+    shape: Any
+    shells: int
+    solids: int
+    closed: bool
+
+
+@dataclass(frozen=True)
+class ShapeCounts:
+    """Subshape census of a TopoDS shape from :func:`describe`."""
+
+    solids: int
+    shells: int
+    faces: int
+
+
+@dataclass(frozen=True)
+class WrittenShape:
+    """What the STEP file on disk actually holds, per :func:`write_and_verify`."""
+
+    path: str
+    counts: ShapeCounts
 
 
 @functools.lru_cache(maxsize=1)
@@ -110,7 +142,7 @@ def _quiet_native_stdout() -> Iterator[None]:
         os.close(devnull)
 
 
-def count_subshapes(shape: Any, ocp: OcpBindings, shape_type: Any) -> int:
+def _count_subshapes(shape: Any, ocp: OcpBindings, shape_type: Any) -> int:
     n = 0
     exp = ocp.topexp.TopExp_Explorer(shape, shape_type)
     while exp.More():
@@ -119,7 +151,20 @@ def count_subshapes(shape: Any, ocp: OcpBindings, shape_type: Any) -> int:
     return n
 
 
-def volume(shape: Any, ocp: OcpBindings) -> float:
+def describe(shape: Any) -> ShapeCounts:
+    """Subshape census of ``shape``: the explorer-counting loop, written once."""
+    ocp = bindings()
+    topabs = ocp.topabs.TopAbs_ShapeEnum
+    return ShapeCounts(
+        solids=_count_subshapes(shape, ocp, topabs.TopAbs_SOLID),
+        shells=_count_subshapes(shape, ocp, topabs.TopAbs_SHELL),
+        faces=_count_subshapes(shape, ocp, topabs.TopAbs_FACE),
+    )
+
+
+def volume(shape: Any) -> float:
+    """Solid volume of ``shape`` in mm3; 0.0 when the kernel cannot measure it."""
+    ocp = bindings()
     try:
         props = ocp.gprops.GProp_GProps()
         ocp.gprop.BRepGProp.VolumeProperties_s(shape, props)
@@ -128,13 +173,14 @@ def volume(shape: Any, ocp: OcpBindings) -> float:
         return 0.0
 
 
-def is_valid(shape: Any, ocp: OcpBindings) -> bool:
+def is_valid(shape: Any) -> bool:
     """Kernel validity check against top-level solids, else shells, else faces.
 
     BRepCheck_Analyzer on a bare compound can flag the container itself even
     when every contained shell/face is fine, so the check descends to the
     top-level subshapes and ANDs their results.
     """
+    ocp = bindings()
     analyzer = ocp.check.BRepCheck_Analyzer
     for shape_type in (
         ocp.topabs.TopAbs_ShapeEnum.TopAbs_SOLID,
@@ -151,6 +197,56 @@ def is_valid(shape: Any, ocp: OcpBindings) -> bool:
         if found:
             return True
     return False
+
+
+def _guarded(op: Any) -> Any | None:
+    """Harvest a boolean op's result, rejecting what the kernel botched.
+
+    ``IsDone`` lies on these bindings (same trap as MakeSolid), so the result
+    is validated by use: guarded ``.Shape()``, kernel-valid, positive volume.
+    """
+    try:
+        shape = op.Shape()
+    except Exception:
+        return None
+    if not is_valid(shape) or volume(shape) <= 0.0:
+        return None
+    return shape
+
+
+def cut(a: Any, b: Any) -> Any | None:
+    """Boolean difference ``a - b``; None when the kernel rejects the result."""
+    algo = bindings().algo
+    return _guarded(algo.BRepAlgoAPI_Cut(a, b))
+
+
+def common(a: Any, b: Any) -> Any | None:
+    """Boolean intersection ``a & b``; None when the kernel rejects the result."""
+    algo = bindings().algo
+    return _guarded(algo.BRepAlgoAPI_Common(a, b))
+
+
+def try_cylinder(
+    point: Any, direction: Any, radius: float, height: float
+) -> Any | None:
+    """Cylinder from ``point`` along ``direction``; None when rejected.
+
+    Same trap as the booleans: IsDone lies False on these bindings even for a
+    good cylinder, so the result is validated by use, not by the flag.
+    Degenerate dimensions and directions are refused up front.
+    """
+    if radius <= 0.0 or height <= 0.0:
+        return None
+    ocp = bindings()
+    try:
+        ax2 = ocp.gp.gp_Ax2(
+            ocp.gp.gp_Pnt(float(point[0]), float(point[1]), float(point[2])),
+            ocp.gp.gp_Dir(float(direction[0]), float(direction[1]), float(direction[2])),
+        )
+        op = ocp.prim.BRepPrimAPI_MakeCylinder(ax2, float(radius), float(height))
+    except Exception:  # degenerate direction (gp_Dir refuses a zero axis)
+        return None
+    return _guarded(op)
 
 
 def _compound(shapes: list[Any], ocp: OcpBindings) -> Any:
@@ -202,14 +298,15 @@ def _shell_is_closed(shell: Any, ocp: OcpBindings) -> bool:
 
 
 def solid_from_triangles(
-    verts: np.ndarray, faces: np.ndarray, tolerance: float, ocp: OcpBindings
-) -> tuple[Any, int, int, bool]:
+    verts: np.ndarray, faces: np.ndarray, tolerance: float
+) -> BuiltSolid:
     """Convert a cleaned triangle mesh into a TopoDS shape.
 
-    Returns ``(shape, shells, solids, all_closed)``. Closed shells are built
-    into solids (compounded when several exist); if no shell closes, the sewn
-    shape is returned as-is for surface-body import.
+    Closed shells are built into solids (compounded when several exist); if no
+    shell closes, the sewn shape is returned as-is for surface-body import and
+    ``closed`` is False. Raises ValueError when nothing survives construction.
     """
+    ocp = bindings()
     b = ocp.builder
 
     vertex_shapes = [
@@ -262,12 +359,12 @@ def solid_from_triangles(
         parts: list[Any] = list(solids)
         parts.extend(open_shells)
         if len(parts) == 1:
-            return parts[0], len(shells), len(solids), all_closed
-        return _compound(parts, ocp), len(shells), len(solids), all_closed
+            return BuiltSolid(parts[0], len(shells), len(solids), all_closed)
+        return BuiltSolid(_compound(parts, ocp), len(shells), len(solids), all_closed)
 
     # Fully open mesh: export the sewn shells (or loose faces) as a surface model.
     if shells:
-        return _compound(shells, ocp), len(shells), 0, False
+        return BuiltSolid(_compound(shells, ocp), len(shells), 0, False)
     faces_out = []
     exp = ocp.topexp.TopExp_Explorer(
         sewing.SewedShape(), ocp.topabs.TopAbs_ShapeEnum.TopAbs_FACE
@@ -277,10 +374,12 @@ def solid_from_triangles(
         exp.Next()
     if not faces_out:
         raise ValueError("Sewing produced no usable shapes")
-    return _compound(faces_out, ocp), 0, 0, False
+    return BuiltSolid(_compound(faces_out, ocp), 0, 0, False)
 
 
-def write_step(shape: Any, path: str, ocp: OcpBindings) -> None:
+def write_step(shape: Any, path: str) -> None:
+    """Write ``shape`` as a millimetre-unit STEP file at ``path``."""
+    ocp = bindings()
     ocp.interface.Interface_Static.SetCVal_s("write.step.unit", "MM")
     writer = ocp.step.STEPControl_Writer()
     with _quiet_native_stdout():
@@ -291,7 +390,9 @@ def write_step(shape: Any, path: str, ocp: OcpBindings) -> None:
         raise RuntimeError(f"STEP write failed (status {status})")
 
 
-def read_step(path: str, ocp: OcpBindings) -> Any:
+def read_step(path: str) -> Any:
+    """Read a STEP file into a TopoDS shape."""
+    ocp = bindings()
     reader = ocp.step.STEPControl_Reader()
     with _quiet_native_stdout():
         status = reader.ReadFile(path)
@@ -299,3 +400,13 @@ def read_step(path: str, ocp: OcpBindings) -> Any:
         raise RuntimeError(f"Failed to read STEP file: {path} (status {status})")
     reader.TransferRoots()
     return reader.OneShape()
+
+
+def write_and_verify(shape: Any, path: str) -> WrittenShape:
+    """Write the STEP file, then report what re-reading it actually finds.
+
+    The write→re-read ritual is the kernel's own acceptance test: CAD apps
+    import what the file holds, not what the writer intended.
+    """
+    write_step(shape, path)
+    return WrittenShape(path=path, counts=describe(read_step(path)))

@@ -75,7 +75,7 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 
 ---
 
-## Candidate 3 — Name the OCP kernel behind step_ops' privates 📐 Design settled 2026-11-30
+## Candidate 3 — Name the OCP kernel behind step_ops' privates ✅ Built 2026-11-30 (design settled same day)
 
 **Settled design** (grilling rounds 1–3; term **OCP kernel** added to `GLOSSARY.md`):
 
@@ -101,12 +101,12 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 
 **Build steps:**
 
-- [ ] Pure-move commit: create `src/ocp_kernel.py` with the seven promoted functions (+ `_compound`, `_shell_is_closed`, `_quiet_native_stdout`) renamed public; `step_ops` and `cad_build` import it; update the three test probe imports; full suite green with zero behavior edits
-- [ ] Deepen commit: verbs per inventory (`BuiltSolid`, `ShapeCounts`, `WrittenShape`); `cut`/`common`/`try_cylinder` validation contract; `write_and_verify` used by both builders; `describe` used by `step_info`; `(shape, ocp)` threading removed
-- [ ] Collapse the three IsDone sites in `cad_build` onto kernel verbs; per-step validation in `_base_solid`'s chain
-- [ ] `BuildResult.holes_skipped` reasons + summary mention (#8 weave-in)
-- [ ] New `tests/test_ocp_kernel.py` at the settled seams: closed cube → `BuiltSolid(solids=1, closed=True)` / open patch → `closed=False`; `cut`/`common` None paths on rejected booleans; `write_and_verify` round-trip counts; `try_cylinder` degenerate radius — plus `holes_skipped` through `features_to_step`
-- [ ] `GLOSSARY.md` OCP kernel term ✅ (settled with design); add `src.ocp_kernel` to the strict-mypy tier in `pyproject.toml`
+- [x] Pure-move commit: create `src/ocp_kernel.py` with the seven promoted functions (+ `_compound`, `_shell_is_closed`, `_quiet_native_stdout`) renamed public; `step_ops` and `cad_build` import it; update the three test probe imports; full suite green with zero behavior edits
+- [x] Deepen commit: verbs per inventory (`BuiltSolid`, `ShapeCounts`, `WrittenShape`); `cut`/`common`/`try_cylinder` validation contract; `write_and_verify` used by both builders; `describe` used by `step_info`; `(shape, ocp)` threading removed
+- [x] Collapse the three IsDone sites in `cad_build` onto kernel verbs; per-step validation in `_base_solid`'s chain
+- [x] `BuildResult.holes_skipped` reasons + summary mention (#8 weave-in)
+- [x] New `tests/test_ocp_kernel.py` at the settled seams: closed cube → `BuiltSolid(solids=1, closed=True)` / open patch → `closed=False`; `cut`/`common` None paths on rejected booleans; `write_and_verify` round-trip counts; `try_cylinder` degenerate radius — plus `holes_skipped` through `features_to_step`
+- [x] `GLOSSARY.md` OCP kernel term ✅ (settled with design); add `src.ocp_kernel` to the strict-mypy tier in `pyproject.toml`
 
 **Files:** `src/cad_build.py:32–40, 129, 161, 219–221, 264–300` · `src/step_ops.py:427–458`
 
