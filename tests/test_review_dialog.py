@@ -322,6 +322,7 @@ def test_window_redetect_loop_uses_edited_settings(qapp, monkeypatch, tmp_path):
 
     from PyQt5.QtWidgets import QWidget
 
+    from src.gui.scene import SceneObject
     from src.gui.window import MainWindow
 
     # A bare QWidget acts as the dialog parent; the handler only touches
@@ -329,7 +330,9 @@ def test_window_redetect_loop_uses_edited_settings(qapp, monkeypatch, tmp_path):
     window = QWidget()
     window.viewer = SimpleNamespace(
         active_index=0,
-        get_objects=lambda: [{"tris": faces, "name": "part"}],
+        get_objects=lambda: [
+            SceneObject(verts=verts, tris=faces, name="part", color=(1.0, 0.8, 0.6))
+        ],
         transformed_vertices=lambda i: verts,
     )
 

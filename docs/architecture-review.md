@@ -12,7 +12,7 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 | 1 | Lift the reconstruct workflow out of the Qt slot | Strong | **Done — built 2026-11-29** |
 | 2 | Reshape the MeshViewer facade | Strong | Open |
 | 3 | Name the OCP kernel behind step_ops' privates | Strong | **Design settled — 2026-11-30** |
-| 4 | Give SceneObject behaviour, not a dict | Strong | Open |
+| 4 | Give SceneObject behaviour, not a dict | Strong | **Done — built 2026-12-02** |
 | 5 | Narrow the review dialog to a decision | Worth exploring | Folds into #1 |
 | 6 | Split mesh_ops: three contracts, one name | Worth exploring | Open |
 | 7 | Make run_busy's contract mechanical | Worth exploring | Open (race inferred, not reproduced) |
@@ -116,12 +116,20 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 
 ---
 
-## Candidate 4 — Give SceneObject behaviour, not a dict
+## Candidate 4 — Give SceneObject behaviour, not a dict ✅ Built 2026-12-02
 
-- [ ] Move cache invalidation behind the object: version counter bumped by `set_geometry()`; delete window's `obj.pop("render_arrays", None)` (`window.py:427`) and distrust viewer's length heuristic (`viewer.py:625`)
-- [ ] Add named accessors: `world_verts()`, `local_mesh()`, `set_geometry()` — names the world-verts-with-local-tris convention callers currently re-derive (`window.py:542`, `scene.py:~576–586`)
-- [ ] One canonical MeshLike adapter module (today three inline `SimpleNamespace` fabrications: `window.py:359, 412`; `scene.py:~617`)
-- [ ] Stop declaring the viewer's private cache key in scene's schema (`scene.py:50`)
+- [x] Move cache invalidation behind the object: version counter bumped by `set_geometry()`; delete window's `obj.pop("render_arrays", None)` (`window.py:427`) and distrust viewer's length heuristic (`viewer.py:625`)
+- [x] Add named accessors: `world_verts()`, `local_mesh()`, `set_geometry()` — names the world-verts-with-local-tris convention callers currently re-derive (`window.py:542`, `scene.py:~576–586`)
+- [x] One canonical MeshLike adapter module (today three inline `SimpleNamespace` fabrications: `window.py:359, 412`; `scene.py:~617`)
+- [x] Stop declaring the viewer's private cache key in scene's schema (`scene.py:50`)
+
+**Build notes (2026-12-02):**
+
+- `SceneObject` is now a class: read-only `verts`/`tris` properties, geometry mutation only via `set_geometry()` (bumps `geometry_version`); the expanded render arrays moved from viewer's `_render_cache` static onto the object (`render_arrays()`, cached keyed by version). Dual pose resolved in one place: `model_matrix()` honours `matrix_override`.
+- New `src/mesh_like.py`: frozen `MeshArrays(vertices, triangles)` — the single fabrication of `mesh_ops.MeshLike`; all three inline `SimpleNamespace` sites deleted. `MeshLike` protocol members became read-only properties so the frozen adapter satisfies it (consumers only ever read).
+- Named accessors `world_verts()` / `local_mesh()` / `world_mesh()` name the world-verts-with-local-tris convention; `SceneModel.transformed_vertices` delegates to the object.
+- Beyond the checklist: `get_transform()` returns a frozen `Transform` dataclass (identity defaults) instead of a string-keyed dict — the last implicit dict contract between scene and the transform UI; `cut_mesh_at_z` / `add_object` retyped to accept `MeshLike`, so callers stop needing o3d meshes as boolean/cut operands (prep for #6).
+- Tests: new `tests/test_scene_object.py` covers version-keyed cache rebuild/hit headless; `test_viewer_render_cache.py` slimmed to the viewer path; fake viewers now inject real `SceneObject`s.
 
 **Files:** `src/gui/scene.py:28–51` · `src/gui/viewer.py:615–641` · `src/gui/window.py:349–437`
 

@@ -243,7 +243,7 @@ class MainWindow(QMainWindow):
         self._syncing = True
         self.object_list.clear()
         for obj in self.viewer.get_objects():
-            self.object_list.addItem(obj["name"])
+            self.object_list.addItem(obj.name)
         if select_name is not None:
             idx = self.viewer.get_index(select_name)
             if idx >= 0:
@@ -278,10 +278,10 @@ class MainWindow(QMainWindow):
         t = self.viewer.get_transform()
         w, d, h = self.viewer.get_dimensions()
         self._syncing = True
-        for spin, key in ((self.spin_x, "rot_x"), (self.spin_y, "rot_y"),
-                          (self.spin_z, "rot_z"), (self.spin_tx, "trans_x"),
-                          (self.spin_ty, "trans_y"), (self.spin_tz, "trans_z")):
-            spin.setValue(t[key])
+        for spin, val in ((self.spin_x, t.rot_x), (self.spin_y, t.rot_y),
+                          (self.spin_z, t.rot_z), (self.spin_tx, t.trans_x),
+                          (self.spin_ty, t.trans_y), (self.spin_tz, t.trans_z)):
+            spin.setValue(val)
         for spin, val in ((self.spin_w, w), (self.spin_d, d), (self.spin_h, h)):
             spin.setValue(val)
         self._syncing = False
@@ -347,8 +347,6 @@ class MainWindow(QMainWindow):
         if self.viewer.active_index < 0:
             QMessageBox.warning(self, "Warning", "Select an object first.")
             return
-        from types import SimpleNamespace
-
         from src.mesh_ops import mesh_health
 
         obj = self.viewer.get_objects()[self.viewer.active_index]
@@ -356,9 +354,7 @@ class MainWindow(QMainWindow):
             report = run_busy(
                 self,
                 "Checking mesh health\u2026",
-                lambda: mesh_health(
-                    SimpleNamespace(vertices=obj["verts"], triangles=obj["tris"])
-                ),
+                lambda: mesh_health(obj.local_mesh()),
             )
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Health check failed: {e}")
@@ -383,13 +379,13 @@ class MainWindow(QMainWindow):
         body += f"\n\nSigned volume: {report.volume:.3f}   Pieces: {report.components}"
         if report.ok:
             QMessageBox.information(
-                self, f"Mesh Health - {obj['name']}",
+                self, f"Mesh Health - {obj.name}",
                 "This mesh is valid.\n\n" + body,
             )
         else:
             detail = "\n".join(f"- {p}" for p in report.problems)
             answer = QMessageBox.question(
-                self, f"Mesh Health - {obj['name']}",
+                self, f"Mesh Health - {obj.name}",
                 "This mesh has problems:\n" + detail + "\n\n" + body
                 + "\n\nAttempt automatic repair?\n"
                   "(Welds vertices, removes degenerate/duplicate faces and caps holes;\n"
@@ -402,15 +398,11 @@ class MainWindow(QMainWindow):
 
     def _repair_active_object(self, obj) -> None:
         """Run repair_mesh on an object and replace its geometry in place."""
-        from types import SimpleNamespace
-
         from src.mesh_ops import mesh_health, repair_mesh
 
         try:
             def _work():
-                repaired = repair_mesh(
-                    SimpleNamespace(vertices=obj["verts"], triangles=obj["tris"])
-                )
+                repaired = repair_mesh(obj.local_mesh())
                 return repaired, mesh_health(repaired)
 
             repaired, after = run_busy(self, "Repairing mesh\u2026", _work)
@@ -418,15 +410,16 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Repair failed", f"Automatic repair failed: {e}")
             return
         if after.ok:
-            # Replace geometry in place; transforms live on separate keys so the
-            # object keeps its position/rotation/scale. Drop the render cache so
-            # the viewer rebuilds its vertex arrays from the new mesh.
-            obj["verts"] = np.asarray(repaired.vertices).copy()
-            obj["tris"] = np.asarray(repaired.triangles).copy()
-            obj.pop("render_arrays", None)
+            # Replace geometry in place; transforms stay untouched so the object
+            # keeps its position/rotation/scale. set_geometry bumps the render
+            # cache version so the viewer rebuilds its vertex arrays.
+            obj.set_geometry(
+                np.asarray(repaired.vertices).copy(),
+                np.asarray(repaired.triangles).copy(),
+            )
             self.viewer.update()
             QMessageBox.information(
-                self, f"Repair complete - {obj['name']}",
+                self, f"Repair complete - {obj.name}",
                 "The mesh was repaired successfully.\n\n"
                 f"Watertight: yes   Pieces: {after.components}   "
                 f"Volume: {after.volume:.3f}\n\n"
@@ -435,7 +428,7 @@ class MainWindow(QMainWindow):
         else:
             remaining = "\n".join(f"- {p}" for p in after.problems)
             QMessageBox.warning(
-                self, f"Repair incomplete - {obj['name']}",
+                self, f"Repair incomplete - {obj.name}",
                 "The mesh was left unchanged; automatic repair could not fix:\n"
                 + remaining,
             )
@@ -454,7 +447,7 @@ class MainWindow(QMainWindow):
             )
             name = self._unique_name(Path(path).stem)
             idx = self.viewer.add_object(mesh, name=name)
-            self._refresh_object_list(select_name=self.viewer.get_objects()[idx]["name"])
+            self._refresh_object_list(select_name=self.viewer.get_objects()[idx].name)
             try:
                 if not is_watertight(mesh):
                     self.statusBar().showMessage(
@@ -502,7 +495,7 @@ class MainWindow(QMainWindow):
             return
         obj = self.viewer.get_objects()[index]
         self._export_step_dialog(
-            self.viewer.transformed_vertices(index), obj["tris"]
+            self.viewer.transformed_vertices(index), obj.tris
         )
 
     def _export_step_dialog(self, verts, faces) -> None:
@@ -552,7 +545,7 @@ class MainWindow(QMainWindow):
             run_reconstruction_session,
         )
 
-        result = run_reconstruction_session(verts, obj["tris"], QtFeatureReviewer(self))
+        result = run_reconstruction_session(verts, obj.tris, QtFeatureReviewer(self))
         if isinstance(result, Cancelled):
             return
         if isinstance(result, Failed):
@@ -605,7 +598,7 @@ class MainWindow(QMainWindow):
             objs = self.viewer.get_objects()
             sel = None
             if 0 <= self.viewer.active_index < len(objs):
-                sel = objs[self.viewer.active_index]["name"]
+                sel = objs[self.viewer.active_index].name
             self._refresh_object_list(select_name=sel)
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to open project: {e}")
@@ -628,7 +621,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Error", f"Failed to save project: {e}")
 
     def _unique_name(self, base):
-        existing = {o["name"] for o in self.viewer.get_objects()}
+        existing = {o.name for o in self.viewer.get_objects()}
         if base not in existing:
             return base
         i = 1
@@ -653,7 +646,7 @@ class MainWindow(QMainWindow):
             mesh = make_primitive(shape, **kwargs)
             name = self._unique_name(shape)
             idx = self.viewer.add_object(mesh, name=name)
-            self._refresh_object_list(select_name=self.viewer.get_objects()[idx]["name"])
+            self._refresh_object_list(select_name=self.viewer.get_objects()[idx].name)
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to create primitive: {e}")
 
@@ -663,7 +656,7 @@ class MainWindow(QMainWindow):
             return
         objs = self.viewer.get_objects()
         active = self.viewer.active_index
-        others = [o["name"] for i, o in enumerate(objs) if i != active]
+        others = [o.name for i, o in enumerate(objs) if i != active]
         if not others:
             QMessageBox.warning(
                 self, "Warning", "Need at least two objects to perform a boolean."
@@ -672,7 +665,7 @@ class MainWindow(QMainWindow):
 
         from PyQt5.QtWidgets import QInputDialog
 
-        active_name = objs[active]["name"]
+        active_name = objs[active].name
         if kind == "difference":
             title = "Boolean Difference"
             prompt = f"Subtract which object from '{active_name}'?"
@@ -744,7 +737,7 @@ class MainWindow(QMainWindow):
             self.viewer.remove_object(idx)
         active_name = None
         if 0 <= self.viewer.active_index < len(self.viewer.get_objects()):
-            active_name = self.viewer.get_objects()[self.viewer.active_index]["name"]
+            active_name = self.viewer.get_objects()[self.viewer.active_index].name
         self._refresh_object_list(select_name=active_name)
 
     # ------------------------------------------------------------------ #

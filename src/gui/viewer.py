@@ -20,12 +20,14 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QLabel, QOpenGLWidget
 
 from .picking import screen_to_world_ray
-from .scene import SceneModel, model_matrix
+from .scene import SceneModel
 
 if TYPE_CHECKING:  # static-analysis-only imports
     import open3d as o3d
 
-    from .scene import SceneObject
+    from src.mesh_ops import MeshLike
+
+    from .scene import SceneObject, Transform
 
     type TriangleMesh = "o3d.geometry.TriangleMesh"
 
@@ -89,7 +91,7 @@ class MeshViewer(QOpenGLWidget):
     # Object management (delegates to SceneModel, emits signals + repaints)
     # ------------------------------------------------------------------ #
     def add_object(
-        self, mesh: TriangleMesh, name: str | None = None, auto_align: bool = True
+        self, mesh: MeshLike, name: str | None = None, auto_align: bool = True
     ) -> int:
         idx = self.scene.add_object(mesh, name=name, auto_align=auto_align)
         self._fit_view()
@@ -188,7 +190,7 @@ class MeshViewer(QOpenGLWidget):
         self.update()
         return ok
 
-    def get_transform(self, index: int | None = None) -> dict[str, float]:
+    def get_transform(self, index: int | None = None) -> Transform:
         return self.scene.get_transform(index)
 
     def center_active_on_plate(self) -> bool:
@@ -312,7 +314,7 @@ class MeshViewer(QOpenGLWidget):
         if hit is None:
             return None
         obj_index, tri_row, point = hit
-        tri_idx = self.scene.objects[obj_index]["tris"][tri_row]
+        tri_idx = self.scene.objects[obj_index].tris[tri_row]
         world = self.scene.transformed_vertices(obj_index)
         tri_verts = world[tri_idx]
         dist = 3.0 * self.zoom
@@ -611,35 +613,6 @@ class MeshViewer(QOpenGLWidget):
         if self._help_label.isVisible():
             self._reposition_help_label()
 
-    @staticmethod
-    def _render_cache(obj: SceneObject) -> tuple[np.ndarray, np.ndarray]:
-        """Per-object ``(positions, normals)`` float32 arrays for vertex-array draws.
-
-        Triangles are expanded once (face normals duplicated to their three
-        vertices for flat shading) and cached on the object, so a mesh with
-        hundreds of thousands of facets costs a single ``glDrawArrays`` per
-        frame instead of millions of immediate-mode calls.
-        """
-        cached = obj.get("render_arrays")
-        n_tris = len(obj["tris"])
-        if cached is not None and len(cached[0]) == 3 * n_tris:
-            return cached
-        tris = obj["tris"]
-        v0 = obj["verts"][tris[:, 0]]
-        v1 = obj["verts"][tris[:, 1]]
-        v2 = obj["verts"][tris[:, 2]]
-        normals = np.cross(v1 - v0, v2 - v0)
-        lengths = np.linalg.norm(normals, axis=1, keepdims=True)
-        lengths[lengths == 0.0] = 1.0
-        normals = normals / lengths
-        positions = np.ascontiguousarray(
-            np.concatenate([v0[:, None], v1[:, None], v2[:, None]], axis=1).reshape(-1, 3),
-            dtype=np.float32,
-        )
-        normals = np.ascontiguousarray(np.repeat(normals, 3, axis=0), dtype=np.float32)
-        obj["render_arrays"] = (positions, normals)
-        return obj["render_arrays"]
-
     def paintGL(self) -> None:
         g = getattr(self, "_gl", None)
         if g is None:
@@ -667,18 +640,18 @@ class MeshViewer(QOpenGLWidget):
         no_emission = (0.0, 0.0, 0.0, 1.0)
         glow = (0.12, 0.12, 0.12, 1.0)
         for i, obj in enumerate(self.scene.objects):
-            if obj["tris"].size == 0 or obj["verts"].size == 0:
+            if obj.tris.size == 0 or obj.verts.size == 0:
                 continue
-            M = obj.get("matrix_override", model_matrix(obj))
+            M = obj.model_matrix()
             g["glPushMatrix"]()
             # glMultMatrixf expects column-major order.
             g["glMultMatrixf"](np.asarray(M, dtype=np.float32).flatten(order="F").tolist())
-            r, gr, b = obj["color"]
+            r, gr, b = obj.color
             # Highlight the active object with a subtle emission glow (hue preserved).
             g["glMaterialfv"](g["GL_FRONT_AND_BACK"], g["GL_EMISSION"],
                               glow if i == self.scene.active_index else no_emission)
             g["glColor3f"](r, gr, b)
-            positions, normals = self._render_cache(obj)
+            positions, normals = obj.render_arrays()
             g["glVertexPointer"](3, g["GL_FLOAT"], 0, positions)
             g["glNormalPointer"](g["GL_FLOAT"], 0, normals)
             g["glDrawArrays"](g["GL_TRIANGLES"], 0, len(positions))
@@ -752,11 +725,11 @@ class MeshViewer(QOpenGLWidget):
         if not (0 <= obj_index < len(self.scene.objects)):
             return
         obj = self.scene.objects[obj_index]
-        if not (0 <= tri_row < len(obj["tris"])):
+        if not (0 <= tri_row < len(obj.tris)):
             return
         g = self._gl
         world = self.scene.transformed_vertices(obj_index)
-        tri = world[obj["tris"][tri_row]]
+        tri = world[obj.tris[tri_row]]
         try:
             from OpenGL.GL import (
                 GL_BLEND,

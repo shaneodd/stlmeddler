@@ -24,11 +24,17 @@ class MeshLike(Protocol):
     """Minimal structural contract consumed by the boolean helpers.
 
     Anything exposing ``.vertices`` / ``.triangles`` arrays (an Open3D
-    TriangleMesh, or a lightweight adapter) is a valid boolean operand.
+    TriangleMesh, a frozen :class:`src.mesh_like.MeshArrays`, or any other
+    lightweight adapter) is a valid boolean operand. The members are declared
+    read-only: the helpers only ever consume them, so immutable adapters
+    satisfy the protocol too.
     """
 
-    vertices: Any
-    triangles: Any
+    @property
+    def vertices(self) -> Any: ...
+
+    @property
+    def triangles(self) -> Any: ...
 
 # Heavy third-party imports are loaded lazily via the _load_* helpers below so
 # importing this module stays cheap and optional dependencies stay optional.
@@ -232,8 +238,8 @@ def primitive_kwargs(
     return params
 
 def cut_mesh_at_z(
-    mesh: TriangleMesh, z_height: float
-) -> tuple[TriangleMesh | None, TriangleMesh | None]:
+    mesh: MeshLike, z_height: float
+) -> tuple[MeshLike | None, MeshLike | None]:
     """Cut a mesh horizontally at the given Z height.
 
     Watertight volumes are cut by boolean-intersecting them with oversized
