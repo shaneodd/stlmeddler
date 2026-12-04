@@ -19,6 +19,7 @@ import numpy as np
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QLabel, QOpenGLWidget
 
+from .camera import CameraState, clamp_zoom, plate_metrics
 from .picking import screen_to_world_ray
 from .scene import SceneModel
 
@@ -45,13 +46,9 @@ class MeshViewer(QOpenGLWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.scene = SceneModel()
-        # Camera parameters (simple orbit view)
-        self.zoom = 1.0
-        self.camera_rot_x = 0.0
-        self.camera_rot_y = 0.0
-        self.camera_rot_z = 0.0
-        # World-space point the camera orbits around and looks at.
-        self.camera_center = np.zeros(3, dtype=float)
+        # Camera state (zoom / orbit rotation / pivot); all view maths derives
+        # from it via src.gui.camera.CameraState.
+        self.camera = CameraState()
         # Build-plate grid metrics, rescaled to the scene on every fit.
         self._plate_half = 10.0
         self._plate_step = 1.0
@@ -288,13 +285,6 @@ class MeshViewer(QOpenGLWidget):
             self.update()
 
     @staticmethod
-    def _world_per_pixel(cam_dist: float, viewport_height: int) -> float:
-        """World units per screen pixel at the orbit pivot depth (45-degree fov)."""
-        if viewport_height <= 0:
-            return 0.0
-        return 2.0 * math.tan(math.radians(45.0) / 2.0) * cam_dist / viewport_height
-
-    @staticmethod
     def _snap_to_vertex(
         hit: np.ndarray, tri_verts: np.ndarray, threshold: float
     ) -> np.ndarray:
@@ -317,8 +307,7 @@ class MeshViewer(QOpenGLWidget):
         tri_idx = self.scene.objects[obj_index].tris[tri_row]
         world = self.scene.transformed_vertices(obj_index)
         tri_verts = world[tri_idx]
-        dist = 3.0 * self.zoom
-        threshold = 10.0 * self._world_per_pixel(dist, self.height())
+        threshold = 10.0 * self.camera.world_per_pixel(self.height())
         return self._snap_to_vertex(point, tri_verts, threshold)
 
     def _measure_click(self, x_px: int, y_px: int) -> None:
@@ -426,31 +415,17 @@ class MeshViewer(QOpenGLWidget):
             verts = np.vstack(filled) if filled else np.empty((0, 3))
         # The plate should cover every object so relative scale reads correctly.
         world_extent = max((float(np.abs(p).max()) for p in all_pts if len(p)), default=0.0)
-        self._plate_half, self._plate_step = self._plate_metrics(world_extent)
+        self._plate_half, self._plate_step = plate_metrics(world_extent)
         if verts.size == 0:
-            self.camera_center = np.zeros(3, dtype=float)
+            self.camera.center = np.zeros(3, dtype=float)
             return
         bmin = verts.min(axis=0)
         bmax = verts.max(axis=0)
         center = (bmin + bmax) / 2.0
         # Bounding-sphere radius from the box centre so corners stay on screen.
         radius = max(float(np.linalg.norm(bmax - bmin)) / 2.0, 0.1)
-        self.camera_center = center.astype(float)
-        self.zoom = (self._fit_distance(radius) / 3.0)
-
-    @staticmethod
-    def _plate_metrics(world_extent: float) -> tuple[float, float]:
-        """Grid (half-size, step) sized to cover the scene with round units."""
-        if world_extent <= 0.0 or not math.isfinite(world_extent):
-            return 10.0, 1.0
-        raw = world_extent * 1.35
-        step_raw = max(raw / 10.0, 1e-9)
-        mag = 10.0 ** math.floor(math.log10(step_raw))
-        frac = step_raw / mag
-        nice = 1.0 if frac < 1.5 else 2.0 if frac < 3.0 else 5.0 if frac < 7.0 else 10.0
-        step = nice * mag
-        half = math.ceil(raw / step) * step
-        return half, step
+        self.camera.center = center.astype(float)
+        self.camera.zoom = (self._fit_distance(radius) / 3.0)
 
     def _fit_distance(self, radius: float) -> float:
         """Camera distance at which a sphere of ``radius`` fits the viewport."""
@@ -524,26 +499,23 @@ class MeshViewer(QOpenGLWidget):
                 glNormalPointer,
                 glPopMatrix,
                 glPushMatrix,
-                glRotatef,
-                glTranslatef,
                 glVertex3f,
                 glVertexPointer,
             )
         except ImportError as e:
             raise RuntimeError("PyOpenGL is required for rendering") from e
-        import math
         self._gl = {
             "glClear": glClear, "glMatrixMode": glMatrixMode,
             "GL_COLOR_BUFFER_BIT": GL_COLOR_BUFFER_BIT, "GL_DEPTH_BUFFER_BIT": GL_DEPTH_BUFFER_BIT,
-            "glLoadIdentity": glLoadIdentity, "glTranslatef": glTranslatef,
-            "glRotatef": glRotatef, "glBegin": glBegin, "GL_TRIANGLES": GL_TRIANGLES,
+            "glLoadIdentity": glLoadIdentity,
+            "glBegin": glBegin, "GL_TRIANGLES": GL_TRIANGLES,
             "GL_LINES": GL_LINES, "glVertex3f": glVertex3f, "glEnd": glEnd,
             "glPushMatrix": glPushMatrix, "glPopMatrix": glPopMatrix,
             "glEnable": glEnable, "GL_DEPTH_TEST": GL_DEPTH_TEST,
             "GL_CULL_FACE": GL_CULL_FACE, "glDisable": glDisable,
             "glClearColor": glClearColor, "glColor3f": glColor3f,
             "GL_PROJECTION": GL_PROJECTION, "GL_MODELVIEW": GL_MODELVIEW,
-            "glFrustum": glFrustum, "glMultMatrixf": glMultMatrixf, "math": math,
+            "glFrustum": glFrustum, "glMultMatrixf": glMultMatrixf,
             "GL_LIGHTING": GL_LIGHTING, "GL_LIGHT0": GL_LIGHT0, "GL_LIGHT1": GL_LIGHT1,
             "GL_NORMALIZE": GL_NORMALIZE, "GL_POSITION": GL_POSITION,
             "glLightfv": glLightfv,
@@ -577,27 +549,13 @@ class MeshViewer(QOpenGLWidget):
         glMaterialfv(GL_FRONT_AND_BACK, GL_SHININESS, 24.0)
         self._setup_projection(self.width(), self.height())
 
-    def _frustum(self, w: int, h: int) -> tuple[float, float, float, float, float, float]:
-        """Camera frustum bounds (left,right,bottom,top,near,far).
-
-        Single source of truth shared by :meth:`_setup_projection` (rendering) and
-        click-to-select ray casting, so picking always matches what is drawn.
-        Near/far follow the current camera distance so framing never clips.
-        """
-        aspect = w / max(h, 1)
-        fov = 45.0
-        dist = 3.0 * self.zoom
-        near = max(0.001, dist * 0.01)
-        far = dist * 50.0 + 100.0
-        # Half-height of the frustum at the near plane: near * tan(fov / 2).
-        fovy = math.tan(math.radians(fov) / 2.0) * near
-        return (-fovy * aspect, fovy * aspect, -fovy, fovy, near, far)
-
     def _setup_projection(self, w: int, h: int) -> None:
         g = self._gl
         g["glMatrixMode"](g["GL_PROJECTION"])
         g["glLoadIdentity"]()
-        left, right, bottom, top, near, far = self._frustum(w, h)
+        # Frustum bounds derive from the shared camera state (single source of
+        # truth with picking rays); near/far follow the orbit distance.
+        left, right, bottom, top, near, far = self.camera.frustum(w, h)
         g["glFrustum"](left, right, bottom, top, near, far)
 
     def resizeGL(self, w: int, h: int) -> None:
@@ -627,13 +585,10 @@ class MeshViewer(QOpenGLWidget):
         # a head key light plus a fill from the upper-left for shape cues.
         g["glLightfv"](g["GL_LIGHT0"], g["GL_POSITION"], (0.0, 0.0, 1.0, 0.0))
         g["glLightfv"](g["GL_LIGHT1"], g["GL_POSITION"], (-0.5, 0.6, 0.4, 0.0))
-        g["glTranslatef"](0.0, 0.0, -3.0 * self.zoom)
-        g["glRotatef"](self.camera_rot_x, 1.0, 0.0, 0.0)
-        g["glRotatef"](self.camera_rot_y, 0.0, 1.0, 0.0)
-        g["glRotatef"](self.camera_rot_z, 0.0, 0.0, 1.0)
-        # Move the orbit pivot to the eye-space origin so it stays screen-centred.
-        cx, cy, cz = self.camera_center
-        g["glTranslatef"](-cx, -cy, -cz)
+        # One modelview from the shared camera state — the same matrix picking
+        # inverts for ray casting, so rays match the drawn image by construction.
+        m = self.camera.modelview()
+        g["glMultMatrixf"](np.asarray(m, dtype=np.float64).flatten(order="F").tolist())
 
         g["glEnableClientState"](g["GL_VERTEX_ARRAY"])
         g["glEnableClientState"](g["GL_NORMAL_ARRAY"])
@@ -689,7 +644,7 @@ class MeshViewer(QOpenGLWidget):
                 glEnd,
                 glVertex3f,
             )
-            marker = 8.0 * self._world_per_pixel(3.0 * self.zoom, self.height())
+            marker = 8.0 * self.camera.world_per_pixel(self.height())
             glDisable(GL_DEPTH_TEST)  # measurement stays visible through the model
             glEnable(GL_LINES)
             if b is not None:
@@ -881,14 +836,7 @@ class MeshViewer(QOpenGLWidget):
         w, h = self.width(), self.height()
         if w <= 0 or h <= 0:
             return None
-        left, right, bottom, top, near, far = self._frustum(w, h)
-        return screen_to_world_ray(
-            width=w, height=h, x_px=x_px, y_px=y_px, zoom=self.zoom,
-            rot_x_deg=self.camera_rot_x, rot_y_deg=self.camera_rot_y,
-            rot_z_deg=self.camera_rot_z, center=self.camera_center,
-            left=left, right=right, bottom=bottom,
-            top=top, near=near, far=far,
-        )
+        return screen_to_world_ray(self.camera, w, h, x_px, y_px)
 
     def _pick_at(self, x_px: int, y_px: int) -> None:
         ray = self._ray_at(x_px, y_px)
@@ -905,8 +853,8 @@ class MeshViewer(QOpenGLWidget):
         if self.last_pos is not None:
             dx = event.x() - self.last_pos.x()
             dy = event.y() - self.last_pos.y()
-            self.camera_rot_x += dy * 0.5
-            self.camera_rot_y += dx * 0.5
+            self.camera.rot_x += dy * 0.5
+            self.camera.rot_y += dx * 0.5
             self.last_pos = event.pos()
             self.update()
             return
@@ -949,8 +897,8 @@ class MeshViewer(QOpenGLWidget):
     def wheelEvent(self, event) -> None:
         delta = event.angleDelta().y() / 120
         if delta > 0:
-            self.zoom *= 1.2 ** delta
+            self.camera.zoom *= 1.2 ** delta
         elif delta < 0:
-            self.zoom /= 1.2 ** (-delta)
-        self.zoom = max(0.001, min(1000.0, self.zoom))
+            self.camera.zoom /= 1.2 ** (-delta)
+        self.camera.zoom = clamp_zoom(self.camera.zoom)
         self.update()

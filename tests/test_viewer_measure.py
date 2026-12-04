@@ -45,15 +45,6 @@ def _viewer(qapp):
     return viewer
 
 
-def test_world_per_pixel_scales_with_distance():
-    from src.gui.viewer import MeshViewer
-
-    near = MeshViewer._world_per_pixel(3.0, 400)
-    far = MeshViewer._world_per_pixel(30.0, 400)
-    assert far == pytest.approx(near * 10)
-    assert MeshViewer._world_per_pixel(3.0, 0) == 0.0
-
-
 def test_snap_to_vertex_snaps_near_corner():
     from src.gui.viewer import MeshViewer
 

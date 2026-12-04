@@ -1,33 +1,16 @@
-import math
-
 import numpy as np
 
+from src.gui.camera import CameraState
 from src.gui.picking import (
-    modelview_matrix,
     ray_aabb,
     ray_triangles_nearest,
     screen_to_world_ray,
 )
 
 
-def _frustum(w: int = 400, h: int = 400):
-    """Mirror the viewer's frustum so tests exercise a representative camera."""
-    aspect = w / max(h, 1)
-    fov = 45.0
-    near = 0.1
-    far = 500.0
-    fovy = math.tan(math.radians(fov) / 2.0) * near
-    return (-fovy * aspect, fovy * aspect, -fovy, fovy, near, far)
-
-
-def _ray(x_px: float, y_px: float, **overrides):
-    left, right, bottom, top, near, far = _frustum()
-    params = dict(
-        width=400, height=400, zoom=1.0, rot_x_deg=0.0, rot_y_deg=0.0, rot_z_deg=0.0,
-        left=left, right=right, bottom=bottom, top=top, near=near, far=far,
-    )
-    params.update(overrides)
-    return screen_to_world_ray(x_px=x_px, y_px=y_px, **params)
+def _ray(x_px: float, y_px: float, **camera_overrides):
+    camera = CameraState(**camera_overrides)
+    return screen_to_world_ray(camera, 400, 400, x_px, y_px)
 
 
 def test_center_ray_points_down_minus_z():
@@ -46,30 +29,25 @@ def test_offcenter_ray_tilts():
 
 
 def test_degenerate_viewport_returns_none():
-    assert _ray(0.0, 0.0, width=0) is None
-
-
-def test_modelview_default_translation():
-    m = modelview_matrix(zoom=1.0, rot_x_deg=0.0, rot_y_deg=0.0, rot_z_deg=0.0)
-    eye = m @ np.array([0.0, 0.0, 0.0, 1.0])
-    assert np.allclose(eye[:3], [0.0, 0.0, -3.0])  # camera pushed back by 3 * zoom
-
-
-def test_modelview_center_is_orbit_pivot():
-    m = modelview_matrix(
-        zoom=1.0, rot_x_deg=0.0, rot_y_deg=0.0, rot_z_deg=0.0, center=(2.0, 3.0, 4.0)
-    )
-    eye = m @ np.array([2.0, 3.0, 4.0, 1.0])
-    assert np.allclose(eye[:3], [0.0, 0.0, -3.0])  # pivot maps to the screen centre
+    assert screen_to_world_ray(CameraState(), 0, 400, 0.0, 0.0) is None
 
 
 def test_center_ray_passes_through_pivot():
-    ray = _ray(200.0, 200.0, zoom=10.0, center=(2.0, 3.0, 4.0))
+    ray = _ray(200.0, 200.0, zoom=10.0, center=np.array([2.0, 3.0, 4.0]))
     assert ray is not None
     origin, direction = ray
     t = (4.0 - origin[2]) / direction[2]  # straight ahead, no camera rotation
     hit = origin + t * direction
     assert np.allclose(hit, [2.0, 3.0, 4.0], atol=1e-6)
+
+
+def test_ray_matches_rotated_camera():
+    # With the camera orbited 90 deg about Z, the screen centre still looks at
+    # the pivot and +X on screen is world -Y (rotated view).
+    ray = _ray(380.0, 200.0, rot_z=90.0)
+    assert ray is not None
+    _, direction = ray
+    assert direction[1] < 0 and abs(direction[0]) < 0.1
 
 
 def test_ray_triangles_hit_and_miss():

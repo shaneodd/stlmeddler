@@ -10,7 +10,7 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 | # | Candidate | Strength | Status |
 |---|-----------|----------|--------|
 | 1 | Lift the reconstruct workflow out of the Qt slot | Strong | **Done — built 2026-11-29** |
-| 2 | Reshape the MeshViewer facade | Strong | Open |
+| 2 | Reshape the MeshViewer facade | Strong | **Design approved — 2026-12-03 (not built)** |
 | 3 | Name the OCP kernel behind step_ops' privates | Strong | **Design settled — 2026-11-30** |
 | 4 | Give SceneObject behaviour, not a dict | Strong | **Done — built 2026-12-02** |
 | 5 | Narrow the review dialog to a decision | Worth exploring | Folds into #1 |
@@ -59,15 +59,32 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 
 ---
 
-## Candidate 2 — Reshape the MeshViewer facade
+## Candidate 2 — Reshape the MeshViewer facade 📝 Design approved 2026-12-03 (grilling round 1 + Q3 follow-up) — not built
 
-- [ ] Delete ~20 pure-delegation methods on `MeshViewer` (`viewer.py:114–206`; e.g. `save_project` at :405 is one line)
-- [ ] Replace the mixed emit/manual contract with one SceneModel change-notification hook the viewer subscribes to (kills `refresh_after_model_change` and its docstring contract, `viewer.py:385–391`)
-- [ ] Remove window's direct bypasses into `viewer.scene.X` (`window.py:701, 727`) or make them the only path — pick one discipline
-- [ ] Extract one camera-matrix function shared by GL setup and picking (today `picking.py:30–41` re-implements it; drift = picks silently off from pixels)
-- [ ] Move tests back inside the interface (`test_viewer_measure.py` drives `_measure_click`; `test_viewer_render_cache.py` touches `_render_cache`)
+**Settled design** (approved by Shane 2026-12-03; implementation deliberately not started):
 
-**Files:** `src/gui/viewer.py:114–206, 370–413, 385–391, 615–641` · `src/gui/window.py:701, 727` · `src/gui/picking.py:30–41`
+- **Radical facade reduction.** Once notification is load-bearing, mutating `viewer.scene` directly is *correct*, not a bypass. Declare `SceneModel` the sanctioned model interface for reads and mutations; shrink `MeshViewer`'s interface to view-level behaviour only — interaction modes (face-pick, measure), camera/fit policy, cut-plane preview, its three Qt signals (`active_changed`, `face_pick_done`, `measure_done`). Delete every pure delegation, including the seven already dead per grep: `remove_by_name`, `apply_transform`, `translate`, `rotate`, `set_scale`, and the facade `cut_active_at_z`/`boolean_active_with`. One way to do each thing: mutate the scene; the viewer follows.
+- **Notification mechanism.** `SceneModel` stays Qt-free, strict-mypy tier. Single internal dispatch `_notify(SceneChange(kind, name_hint))` with selective registration sugar `on_structure(cb)` / `on_pose(cb)` / `on_active(cb)` — kind-filtered views over one subscriber list. The dispatcher fans STRUCTURE out to structure+pose+active subscribers (implication rule in exactly one place); every mutator emits once no matter how many domains it touches. Raw independent hook lists rejected: they'd make multi-domain mutators (`remove_object`, `replace_all`) fire 2–3 lists and re-open the forget-to-notify drift this candidate exists to kill.
+- **Viewer policy.** Viewer subscribes in `__init__`: STRUCTURE → fit + repaint, POSE → repaint, ACTIVE → `active_changed.emit()` + repaint. SceneModel says *what kind* happened; the viewer alone decides what that means visually.
+- **Threading split (lands half of Candidate 7).** Two-phase slow ops: pure `mesh_ops` compute (`cut_mesh_at_z`, boolean ops) runs on the `run_busy` worker thread over plain arrays; results are applied to the scene on the main thread through notifying mutators. New invariant: *SceneModel mutation happens on the GUI thread only* — synchronous callbacks depend on it. The `viewer.scene.cut_active_at_z`/`boolean_active_with` bypasses (`window.py:686, 712`) and `refresh_after_model_change` die together.
+- **Stable scene identity.** `scene.replace_all(objects, active_index)` as a STRUCTURE mutator replaces the viewer's `self.scene = SceneModel.load_project(...)` object-swap (which would orphan subscriptions). Instance identity stable after construction; load gets fit + repaint + signals via notification; viewer save/load wrappers deleted.
+- **Window subscribes too.** MainWindow registers on the same hooks — the ~8 manual `_refresh_object_list(select_name=...)` call sites disappear; the event's name hint drives row selection ("select the new/renamed part"). The `_syncing` guard stays (it guards Qt signal echo between list and viewer, a different problem). "One change-notification hook" isn't satisfied while window still refreshes by hand.
+- **CameraState module.** New Qt-free `src/gui/camera.py` (strict-mypy tier): holds zoom/rot xyz/center with `frustum(w, h)`, `modelview()`, `distance` (the 3.0×zoom orbit constant, single-sourced — today it appears 4×), and `world_per_pixel(h)` derived from the frustum instead of re-hardcoding the 45° fov (today 3×). `paintGL` replaces its translate/rotate chain with one `glMultMatrixf(camera.modelview())`; `picking.modelview_matrix` is absorbed/delegates — GL setup and picking share one matrix by construction, drift becomes impossible.
+- **Repair path through the model.** Add `scene.set_object_geometry(index, verts, tris)` (notifies); window's repair drops its direct `obj.set_geometry(...)` + manual `viewer.update()` (`window.py:~415–420`). Invariant with no exceptions: every scene-visible change flows through SceneModel and all subscribers hear about it.
+- **Tests (pragmatic strictness).** Interaction contract moves inside the interface: QTest mouse events through real handlers (works offscreen — `paintGL` no-ops without a GL context) plus public readback `viewer.measurement -> Measurement | None`. Pure statics become public in Qt-free modules and are tested there: `_world_per_pixel` → camera, `_snap_to_vertex` → picking/camera, `_plate_metrics` → camera. Hover-throttle internals (`_last_hover_at`) stay poked in tests — a clock seam for 30 ms of simulated wall time buys ceremony, not leverage.
+- **Staging.** Three commits, green at each: ① `camera.py` extraction + shared modelview (independent, bisectable); ② notification + threading split + facade deletion + window rewiring (mutually dependent — wrappers can't die before notification exists, and notification without deleting them is dead weight); ③ test relocation. Checklist tick + build notes in the final commit.
+
+**Build steps:**
+
+- [ ] `src/gui/camera.py`: CameraState (`frustum`/`modelview`/`distance`/`world_per_pixel`); `paintGL` via single `glMultMatrixf`; `picking.modelview_matrix` delegates; join strict-mypy tier; headless camera-math tests
+- [ ] SceneModel: `SceneChange` kinds + single `_notify` dispatch + `on_structure`/`on_pose`/`on_active` sugar; add `replace_all`, `set_object_geometry`
+- [ ] Threading split: window cut/boolean run pure `mesh_ops` on the worker, apply results main-thread via notifying mutators; delete `refresh_after_model_change`
+- [ ] Viewer subscribes (fit/repaint/`active_changed`); delete all pass-throughs + the seven dead methods; viewer interface = modes, camera/fit, cut-plane preview, signals
+- [ ] Window rewiring: direct scene reads/mutations, subscribe for list refresh, drop the manual `_refresh_object_list` ritual and save/load wrappers
+- [ ] Public `viewer.measurement` readback; QTest-driven interaction tests; relocate pure statics + their tests
+- [ ] Tick this checklist + build notes
+
+**Files:** `src/gui/viewer.py:114–206, 370–413, 385–391, 615–641` · `src/gui/window.py:686, 712 (+~415 repair)` · `src/gui/picking.py:30–41` · new `src/gui/camera.py`
 
 **Problem.** Textbook shallow module: interface (25+ methods, inconsistent emit behaviour, invisible refresh-ordering constraint) nearly as complex as the implementation; callers bypass it inconsistently. Deletion test: removing pass-throughs moves complexity nowhere — they're noise.
 
