@@ -1,4 +1,8 @@
-"""Headless tests for the measure-mode helpers and interaction state machine."""
+"""Headless tests for the measure-mode interaction state machine.
+
+Clicks are delivered as synthetic Qt mouse events so they cross the widget's
+real press/release handlers, not private methods.
+"""
 
 import os
 from types import SimpleNamespace
@@ -10,6 +14,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 pytest.importorskip("PyQt5")
 
+from PyQt5.QtCore import QPoint, Qt  # noqa: E402
+from PyQt5.QtTest import QTest  # noqa: E402
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 BOX_TRIS = np.array(
@@ -45,6 +51,12 @@ def _viewer(qapp):
     return viewer
 
 
+def _click(viewer, x: int, y: int) -> None:
+    QTest.mouseClick(
+        viewer, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(x, y)
+    )
+
+
 def test_measure_state_machine(qapp):
     viewer = _viewer(qapp)
     viewer.scene.add_object(_box(), name="box", auto_align=False)
@@ -57,18 +69,18 @@ def test_measure_state_machine(qapp):
     assert "first point" in viewer._help_label.text()
 
     # First click near a top corner -> sets A (snapped to a vertex).
-    viewer._measure_click(200, 200)
+    _click(viewer, 200, 200)
     assert viewer._measure_a is not None
     assert viewer._measure_b is None
     assert "second point" in viewer._help_label.text()
 
     # Second click on a different corner -> sets B and reports a distance in mm.
-    viewer._measure_click(230, 200)
+    _click(viewer, 230, 200)
     assert viewer._measure_b is not None
     assert "mm" in viewer._help_label.text()
 
     # A third click starts a fresh measurement (B cleared back to pending).
-    viewer._measure_click(180, 210)
+    _click(viewer, 180, 210)
     assert viewer._measure_b is None
     assert "second point" in viewer._help_label.text()
 
@@ -82,7 +94,7 @@ def test_measure_click_ignores_empty_space(qapp):
     viewer = _viewer(qapp)
     viewer.scene.add_object(_box(), name="box", auto_align=False)
     viewer.start_measure_mode()
-    viewer._measure_click(3, 3)  # empty corner: no geometry
+    _click(viewer, 3, 3)  # empty corner: no geometry
     assert viewer._measure_a is None
 
 
