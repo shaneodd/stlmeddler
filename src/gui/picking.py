@@ -12,11 +12,25 @@ derive their matrices from the same camera state by construction.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 
 from .camera import CameraState
 
 EPS = 1e-9
+
+
+@dataclass(frozen=True)
+class Measurement:
+    """A completed two-point surface reading in world millimetres."""
+
+    a: np.ndarray
+    b: np.ndarray
+
+    @property
+    def distance(self) -> float:
+        return float(np.linalg.norm(self.b - self.a))
 
 
 def perspective_from_frustum(

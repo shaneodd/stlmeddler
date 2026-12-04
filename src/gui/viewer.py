@@ -1,40 +1,30 @@
 """
 MeshViewer widget for displaying Open3D meshes in a Qt OpenGL canvas.
 
-The viewer is a thin Qt/OpenGL facade over :class:`src.gui.scene.SceneModel`,
-which owns the list of independent objects, their per-object transforms and
-colours. All object-management and transform logic lives in ``SceneModel`` so it
-can be tested without a display
-this class only renders and handles input.
+The viewer is a thin Qt/OpenGL view over :class:`src.gui.scene.SceneModel`,
+which is the sanctioned model interface for reads *and* mutations. The viewer
+subscribes to scene changes at construction and follows: STRUCTURE re-frames
+and repaints, POSE repaints, ACTIVE emits ``active_changed`` and repaints.
+Its own interface is view-level behaviour only — interaction modes (face-pick,
+measure), camera/fit policy, cut-plane preview, and its three Qt signals.
 """
 
 from __future__ import annotations
 
 import math
 import time
-from collections.abc import Sequence
-from typing import TYPE_CHECKING
 
 import numpy as np
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QLabel, QOpenGLWidget
 
 from .camera import CameraState, clamp_zoom, plate_metrics
-from .picking import screen_to_world_ray, snap_to_vertex
-from .scene import SceneModel
-
-if TYPE_CHECKING:  # static-analysis-only imports
-    import open3d as o3d
-
-    from src.mesh_ops import MeshLike
-
-    from .scene import SceneObject, Transform
-
-    type TriangleMesh = "o3d.geometry.TriangleMesh"
+from .picking import Measurement, screen_to_world_ray, snap_to_vertex
+from .scene import SceneChange, SceneModel
 
 
 class MeshViewer(QOpenGLWidget):
-    """Multi-object OpenGL mesh viewer (Qt facade over :class:`SceneModel`)."""
+    """Multi-object OpenGL mesh viewer (Qt view over :class:`SceneModel`)."""
 
     # Emitted with the new active index whenever selection changes (-1 = none).
     active_changed = pyqtSignal(int)
@@ -46,6 +36,11 @@ class MeshViewer(QOpenGLWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.scene = SceneModel()
+        # Follow the model: it says *what kind* changed; this view alone decides
+        # what that means visually. (STRUCTURE's fan-out reaches all three.)
+        self.scene.on_structure(self._on_scene_structure)
+        self.scene.on_pose(lambda _change: self.update())
+        self.scene.on_active(self._on_scene_active)
         # Camera state (zoom / orbit rotation / pivot); all view maths derives
         # from it via src.gui.camera.CameraState.
         self.camera = CameraState()
@@ -85,119 +80,15 @@ class MeshViewer(QOpenGLWidget):
         self._help_label.hide()
 
     # ------------------------------------------------------------------ #
-    # Object management (delegates to SceneModel, emits signals + repaints)
+    # Scene subscription (the model says what changed; the view follows)
     # ------------------------------------------------------------------ #
-    def add_object(
-        self, mesh: MeshLike, name: str | None = None, auto_align: bool = True
-    ) -> int:
-        idx = self.scene.add_object(mesh, name=name, auto_align=auto_align)
+    def _on_scene_structure(self, _change: SceneChange) -> None:
         self._fit_view()
+        self.update()
+
+    def _on_scene_active(self, _change: SceneChange) -> None:
         self.active_changed.emit(self.scene.active_index)
         self.update()
-        return idx
-
-    def remove_object(self, index: int) -> None:
-        self.scene.remove_object(index)
-        self._fit_view()
-        self.active_changed.emit(self.scene.active_index)
-        self.update()
-
-    def remove_by_name(self, name: str) -> bool:
-        ok = self.scene.remove_by_name(name)
-        if ok:
-            self._fit_view()
-            self.active_changed.emit(self.scene.active_index)
-            self.update()
-        return ok
-
-    def get_objects(self) -> list[SceneObject]:
-        return self.scene.get_objects()
-
-    def get_index(self, name: str) -> int:
-        return self.scene.get_index(name)
-
-    @property
-    def active_index(self) -> int:
-        return self.scene.active_index
-
-    def set_active(self, index: int) -> None:
-        before = self.scene.active_index
-        self.scene.set_active(index)
-        if self.scene.active_index != before:
-            self._fit_view()
-            self.active_changed.emit(self.scene.active_index)
-            self.update()
-
-    # ------------------------------------------------------------------ #
-    # Per-object transforms (delegate + repaint)
-    # ------------------------------------------------------------------ #
-    def apply_transform(self, matrix: np.ndarray, index: int | None = None) -> None:
-        self.scene.apply_transform(matrix, index)
-        self.update()
-
-    def translate(self, vec: Sequence[float], index: int | None = None) -> None:
-        self.scene.translate(vec, index)
-        self.update()
-
-    def rotate(self, axis: Sequence[float], angle_rad: float, index: int | None = None) -> None:
-        self.scene.rotate(axis, angle_rad, index)
-        self.update()
-
-    def set_rotation(
-        self,
-        rx: float | None = None,
-        ry: float | None = None,
-        rz: float | None = None,
-        index: int | None = None,
-    ) -> None:
-        self.scene.set_rotation(rx, ry, rz, index)
-        self.update()
-
-    def set_translation(
-        self,
-        tx: float | None = None,
-        ty: float | None = None,
-        tz: float | None = None,
-        index: int | None = None,
-    ) -> None:
-        self.scene.set_translation(tx, ty, tz, index)
-        self.update()
-
-    def set_scale(
-        self,
-        sx: float | None = None,
-        sy: float | None = None,
-        sz: float | None = None,
-        index: int | None = None,
-    ) -> None:
-        self.scene.set_scale(sx, sy, sz, index)
-        self.update()
-
-    def get_dimensions(self, index: int | None = None) -> tuple[float, float, float]:
-        return self.scene.get_dimensions(index)
-
-    def set_dimensions(
-        self,
-        width: float | None = None,
-        depth: float | None = None,
-        height: float | None = None,
-        index: int | None = None,
-    ) -> bool:
-        ok = self.scene.set_dimensions(width, depth, height, index)
-        self.update()
-        return ok
-
-    def get_transform(self, index: int | None = None) -> Transform:
-        return self.scene.get_transform(index)
-
-    def center_active_on_plate(self) -> bool:
-        """Centre the active object over the plate origin, resting on Z=0."""
-        if not self.scene.center_active_on_plate():
-            return False
-        self._fit_view()
-        self.active_changed.emit(self.scene.active_index)  # refresh transform UI
-        self.update()
-        return True
 
     # ------------------------------------------------------------------ #
     # Face-pick mode: the next clicked face is laid flat on the build plate
@@ -239,13 +130,11 @@ class MeshViewer(QOpenGLWidget):
             return False  # stay armed until a real face is clicked
         idx, tri = hit
         if idx != self.scene.active_index:
-            self.set_active(idx)
+            self.scene.set_active(idx)
         if not self.scene.align_face_to_plate(tri, index=idx, view_dir=tuple(ray[1])):
             self.scene.align_active_to_plate(idx)
+        # The POSE (and maybe ACTIVE) notification repaints and refreshes the UI.
         self._exit_face_pick_mode()
-        self._fit_view()
-        self.active_changed.emit(self.scene.active_index)  # refresh transform UI
-        self.update()
         return True
 
     # ------------------------------------------------------------------ #
@@ -271,6 +160,13 @@ class MeshViewer(QOpenGLWidget):
     @property
     def measure_mode(self) -> bool:
         return self._measure_mode
+
+    @property
+    def measurement(self) -> Measurement | None:
+        """The completed reading once both endpoints are clicked, else ``None``."""
+        if self._measure_a is None or self._measure_b is None:
+            return None
+        return Measurement(self._measure_a, self._measure_b)
 
     def _exit_measure_mode(self) -> None:
         if self._measure_mode:
@@ -319,9 +215,10 @@ class MeshViewer(QOpenGLWidget):
         self.update()
 
     def _measure_distance_text(self) -> str:
-        if self._measure_a is None or self._measure_b is None:
+        measurement = self.measurement
+        if measurement is None:
             return ""
-        return f"{float(np.linalg.norm(self._measure_b - self._measure_a)):.2f}"
+        return f"{measurement.distance:.2f}"
 
     def _update_measure_hover(self, x_px: int, y_px: int) -> None:
         """Live second endpoint while dragging the measure after the first click."""
@@ -346,51 +243,6 @@ class MeshViewer(QOpenGLWidget):
     def _set_help_text(self, text: str) -> None:
         self._help_label.setText(text)
         self._reposition_help_label()
-
-    def cut_active_at_z(self, z_height: float) -> list[str]:
-        added = self.scene.cut_active_at_z(z_height)
-        self._fit_view()
-        self.active_changed.emit(self.scene.active_index)
-        self.update()
-        return added
-
-    def boolean_active_with(self, other_index: int, kind: str) -> str | None:
-        name = self.scene.boolean_active_with(other_index, kind)
-        if name is not None:
-            self._fit_view()
-            self.active_changed.emit(self.scene.active_index)
-            self.update()
-        return name
-
-    def refresh_after_model_change(self) -> None:
-        """Re-frame and repaint after ``self.scene`` was mutated elsewhere
-        (e.g. by a background thread inside :func:`src.gui.busy.run_busy`)."""
-        self._fit_view()
-        self.active_changed.emit(self.scene.active_index)
-        self.update()
-
-    # ------------------------------------------------------------------ #
-    # Geometry helpers for export / framing
-    # ------------------------------------------------------------------ #
-    def transformed_vertices(self, index: int) -> np.ndarray:
-        return self.scene.transformed_vertices(index)
-
-    def merged_mesh(self) -> TriangleMesh:
-        return self.scene.merged_mesh()
-
-    # ------------------------------------------------------------------ #
-    # Project persistence (delegates to SceneModel; load refreshes the view)
-    # ------------------------------------------------------------------ #
-    def save_project(self, path: str) -> None:
-        """Save the whole multi-object scene to a ``.stlproj`` bundle."""
-        self.scene.save_project(path)
-
-    def load_project(self, path: str) -> None:
-        """Replace the scene with objects loaded from a ``.stlproj`` bundle."""
-        self.scene = SceneModel.load_project(path)
-        self._fit_view()
-        self.active_changed.emit(self.scene.active_index)
-        self.update()
 
     def _fit_view(self) -> None:
         """Frame the active object (or the whole scene) centred in the viewport."""
@@ -835,8 +687,8 @@ class MeshViewer(QOpenGLWidget):
         if idx_tri is None:
             return
         idx, _tri = idx_tri
-        if idx != self.active_index:
-            self.set_active(idx)
+        if idx != self.scene.active_index:
+            self.scene.set_active(idx)  # ACTIVE notification emits + repaints
 
     def mouseMoveEvent(self, event) -> None:
         if self.last_pos is not None:

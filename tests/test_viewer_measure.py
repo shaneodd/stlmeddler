@@ -47,7 +47,7 @@ def _viewer(qapp):
 
 def test_measure_state_machine(qapp):
     viewer = _viewer(qapp)
-    viewer.add_object(_box(), name="box", auto_align=False)
+    viewer.scene.add_object(_box(), name="box", auto_align=False)
 
     signals = []
     viewer.measure_done.connect(lambda: signals.append(1))
@@ -80,7 +80,7 @@ def test_measure_state_machine(qapp):
 
 def test_measure_click_ignores_empty_space(qapp):
     viewer = _viewer(qapp)
-    viewer.add_object(_box(), name="box", auto_align=False)
+    viewer.scene.add_object(_box(), name="box", auto_align=False)
     viewer.start_measure_mode()
     viewer._measure_click(3, 3)  # empty corner: no geometry
     assert viewer._measure_a is None
@@ -88,7 +88,7 @@ def test_measure_click_ignores_empty_space(qapp):
 
 def test_starting_measure_cancels_face_pick(qapp):
     viewer = _viewer(qapp)
-    viewer.add_object(_box(), name="box", auto_align=False)
+    viewer.scene.add_object(_box(), name="box", auto_align=False)
     viewer.start_face_pick_mode()
     viewer.start_measure_mode()
     assert viewer.measure_mode

@@ -322,19 +322,18 @@ def test_window_redetect_loop_uses_edited_settings(qapp, monkeypatch, tmp_path):
 
     from PyQt5.QtWidgets import QWidget
 
-    from src.gui.scene import SceneObject
+    from src.gui.scene import SceneModel
     from src.gui.window import MainWindow
 
     # A bare QWidget acts as the dialog parent; the handler only touches
-    # self.viewer and self, so MainWindow.__init__ (GL viewer) is not needed.
+    # self.viewer.scene and self, so MainWindow.__init__ (GL viewer) is not needed.
     window = QWidget()
-    window.viewer = SimpleNamespace(
-        active_index=0,
-        get_objects=lambda: [
-            SceneObject(verts=verts, tris=faces, name="part", color=(1.0, 0.8, 0.6))
-        ],
-        transformed_vertices=lambda i: verts,
+    scene = SceneModel()
+    # MeshLike with open3d semantics: .triangles are indices, not coordinates.
+    scene.add_object(
+        SimpleNamespace(vertices=verts, triangles=faces), name="part", auto_align=False
     )
+    window.viewer = SimpleNamespace(scene=scene)
 
     seen = []
 

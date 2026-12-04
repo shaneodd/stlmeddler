@@ -17,6 +17,66 @@ def _cube(size=1.0):
 
 
 # --------------------------------------------------------------------- #
+# Cut / boolean application (the composition MainWindow performs)
+#
+# The scene no longer owns composite cut/boolean methods: the GUI runs pure
+# mesh_ops on a worker thread and applies results through notifying mutators.
+# These helpers mirror that flow so the behavioral contract stays pinned at
+# the model level without Qt.
+# --------------------------------------------------------------------- #
+def _unique_name(m, base):
+    existing = {o.name for o in m.objects}
+    if base not in existing:
+        return base
+    i = 1
+    while f"{base}_{i}" in existing:
+        i += 1
+    return f"{base}_{i}"
+
+
+def _apply_cut(m, z_height):
+    """Cut the active object at ``z_height``; returns added names."""
+    from src.mesh_ops import cut_mesh_at_z
+
+    obj = m.objects[m.active_index]
+    base_name = obj.name
+    bottom, top = cut_mesh_at_z(obj.world_mesh(), z_height)
+    m.remove_object(m.active_index)
+    added = []
+    for piece, suffix in ((bottom, "_bottom"), (top, "_top")):
+        if piece is not None and len(piece.vertices):
+            idx = m.add_object(
+                piece, name=_unique_name(m, f"{base_name}{suffix}"), auto_align=False
+            )
+            added.append(m.objects[idx].name)
+    return added
+
+
+def _apply_boolean(m, other_index, kind):
+    """Boolean the active object (A) with another (B); returns result name.
+
+    Invalid operands return None with the scene unchanged.
+    """
+    from src.mesh_ops import boolean_difference, boolean_union
+
+    active = m.active_index
+    if not (0 <= active < len(m.objects)):
+        return None
+    if other_index == active or not (0 <= other_index < len(m.objects)):
+        return None
+
+    name_a = m.objects[active].name
+    name_b = m.objects[other_index].name
+    func = boolean_difference if kind == "difference" else boolean_union
+    result = func(m.objects[active].world_mesh(), m.objects[other_index].world_mesh())
+
+    m.remove_by_name(name_a)
+    m.remove_by_name(name_b)
+    idx = m.add_object(result, name=_unique_name(m, name_a), auto_align=False)
+    return m.objects[idx].name
+
+
+# --------------------------------------------------------------------- #
 # Object management
 # --------------------------------------------------------------------- #
 def test_add_get_set_active_roundtrip():
@@ -125,7 +185,7 @@ def test_cut_produces_two_distinct_named_objects():
 
     s = SceneModel()
     s.add_object(_cube(size=2.0), name="block")  # spans z[0,2] after align
-    added = s.cut_active_at_z(1.0)
+    added = _apply_cut(s, 1.0)
 
     assert len(added) == 2
     names = {o.name for o in s.get_objects()}
@@ -138,7 +198,7 @@ def test_cut_outside_bounds_yields_single_part():
 
     s = SceneModel()
     s.add_object(_cube(size=2.0), name="block")
-    added = s.cut_active_at_z(100.0)  # plane above the whole mesh
+    added = _apply_cut(s, 100.0)  # plane above the whole mesh
 
     assert len(added) == 1
     assert s.get_index("block_bottom") >= 0
@@ -222,7 +282,7 @@ def test_project_roundtrip_with_cut_parts(tmp_path):
 
     m = SceneModel()
     m.add_object(_cube(size=2.0), name="block")  # spans z[0,2] after align
-    added = m.cut_active_at_z(1.0)
+    added = _apply_cut(m, 1.0)
     assert len(added) == 2
 
     before_bounds = np.asarray(m.merged_mesh().vertices).max(axis=0)
@@ -282,7 +342,7 @@ def _two_overlapping_boxes():
 
 def test_boolean_union_consumes_both_operands():
     m = _two_overlapping_boxes()
-    result = m.boolean_active_with(1, "union")
+    result = _apply_boolean(m, 1, "union")
 
     assert result == "A"
     assert len(m.objects) == 1
@@ -292,7 +352,7 @@ def test_boolean_union_consumes_both_operands():
 
 def test_boolean_difference_consumes_both_operands():
     m = _two_overlapping_boxes()
-    result = m.boolean_active_with(1, "difference")
+    result = _apply_boolean(m, 1, "difference")
 
     assert result == "A"
     assert len(m.objects) == 1
@@ -309,7 +369,7 @@ def test_boolean_removal_is_index_order_independent():
     m.add_object(_cube(size=1.0), name="B", auto_align=False)
     m.set_active(1)  # B active, A (index 0) is the other operand
 
-    result = m.boolean_active_with(0, "union")
+    result = _apply_boolean(m, 0, "union")
     assert result == "B"
     assert len(m.objects) == 1
 
@@ -319,8 +379,8 @@ def test_boolean_invalid_operand_index_is_noop():
     before = [o.name for o in m.objects]
 
     # self index (active is 0) and out-of-range both return None, scene unchanged.
-    assert m.boolean_active_with(0, "union") is None
-    assert m.boolean_active_with(99, "difference") is None
+    assert _apply_boolean(m, 0, "union") is None
+    assert _apply_boolean(m, 99, "difference") is None
     assert [o.name for o in m.objects] == before
 
 
@@ -333,7 +393,7 @@ def test_cut_pieces_are_watertight_volumes():
 
     m = SceneModel()
     m.add_object(_cube(size=2.0), name="A")
-    added = m.cut_active_at_z(1.0)
+    added = _apply_cut(m, 1.0)
     assert len(added) == 2
     for i, o in enumerate(m.objects):
         tri = trimesh.Trimesh(vertices=m.transformed_vertices(i), faces=o.tris, process=False)
@@ -348,13 +408,13 @@ def test_boolean_after_cut_and_move_succeeds():
     for kind in ("union", "difference"):
         m = SceneModel()
         m.add_object(_cube(size=2.0), name="A")
-        added = m.cut_active_at_z(1.0)
+        added = _apply_cut(m, 1.0)
         m.add_object(_cube(size=3.0), name="B", auto_align=False)
 
         part = added[0]
         m.set_active(m.get_index(part))
         m.translate([4.0, -2.0, 1.5])
-        result = m.boolean_active_with(m.get_index("B"), kind)
+        result = _apply_boolean(m, m.get_index("B"), kind)
 
         names = [o.name for o in m.objects]
         assert result == part, (kind, result)

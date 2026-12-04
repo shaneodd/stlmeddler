@@ -12,8 +12,9 @@ import io
 import json
 import math
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from enum import Enum, auto
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -28,6 +29,37 @@ if TYPE_CHECKING:  # imported for static analysis only, never at runtime here
     from src.mesh_ops import MeshLike
 
     type TriangleMesh = "o3d.geometry.TriangleMesh"
+
+
+class SceneChangeKind(Enum):
+    """Domain of a scene mutation; drives which subscribers are notified."""
+
+    STRUCTURE = auto()  # object list membership or geometry changed
+    POSE = auto()       # an object's transform changed
+    ACTIVE = auto()     # the selected object changed
+
+
+# The implication rule, in exactly one place: a STRUCTURE change may move the
+# selection and every derived view, so it fans out to all three hook kinds;
+# POSE and ACTIVE changes stay in their own lane.
+_FANOUT: dict[SceneChangeKind, frozenset[SceneChangeKind]] = {
+    SceneChangeKind.STRUCTURE: frozenset(SceneChangeKind),
+    SceneChangeKind.POSE: frozenset({SceneChangeKind.POSE}),
+    SceneChangeKind.ACTIVE: frozenset({SceneChangeKind.ACTIVE}),
+}
+
+
+@dataclass(frozen=True)
+class SceneChange:
+    """One scene mutation. ``name_hint`` names the new/renamed part (when the
+    dispatcher knows one) so listeners can, e.g., select its list row."""
+
+    kind: SceneChangeKind
+    name_hint: str | None = None
+
+
+# A subscriber callback; receives every change its hook kind is reached by.
+SceneListener = Callable[[SceneChange], None]
 
 
 class SceneObject:
@@ -236,11 +268,41 @@ def matrix_to_euler(R: np.ndarray) -> tuple[float, float, float]:
 
 
 class SceneModel:
-    """Ordered collection of independently transformable mesh objects."""
+    """Ordered collection of independently transformable mesh objects.
+
+    The sanctioned mutation interface for the scene: every mutator emits a
+    :class:`SceneChange` once (no matter how many domains it touches), and
+    subscribers registered through :meth:`on_structure` / :meth:`on_pose` /
+    :meth:`on_active` react. Mutations must happen on the GUI thread — the
+    callbacks run synchronously from here.
+    """
 
     def __init__(self) -> None:
         self.objects: list[SceneObject] = []
         self.active_index: int = -1
+        # One subscriber list; each entry is (kinds it listens to, callback).
+        self._subscribers: list[tuple[frozenset[SceneChangeKind], SceneListener]] = []
+
+    # ------------------------------------------------------------------ #
+    # Change notification
+    # ------------------------------------------------------------------ #
+    def on_structure(self, listener: SceneListener) -> None:
+        """Listen for object-list/geometry changes (also hears the fan-out)."""
+        self._subscribers.append((frozenset({SceneChangeKind.STRUCTURE}), listener))
+
+    def on_pose(self, listener: SceneListener) -> None:
+        """Listen for transform changes."""
+        self._subscribers.append((frozenset({SceneChangeKind.POSE}), listener))
+
+    def on_active(self, listener: SceneListener) -> None:
+        """Listen for selection changes."""
+        self._subscribers.append((frozenset({SceneChangeKind.ACTIVE}), listener))
+
+    def _notify(self, change: SceneChange) -> None:
+        reached = _FANOUT[change.kind]
+        for interests, listener in list(self._subscribers):
+            if reached & interests:
+                listener(change)
 
     # ------------------------------------------------------------------ #
     # Object management
@@ -262,15 +324,19 @@ class SceneModel:
             trans_x, trans_y = -float(centroid[0]), -float(centroid[1])
             trans_z = -min_z
 
+        final_name = name or f"object_{len(self.objects)}"
         obj = SceneObject(
             verts=verts,
             tris=tris,
-            name=name or f"object_{len(self.objects)}",
+            name=final_name,
             color=tuple(float(c) for c in np.random.uniform(0.45, 1.0, 3)),
             trans_x=trans_x, trans_y=trans_y, trans_z=trans_z,
         )
         self.objects.append(obj)
-        self.set_active(len(self.objects) - 1)
+        # Selection moves with the new object; STRUCTURE's fan-out covers it,
+        # so this composite mutator still emits exactly one event.
+        self.active_index = len(self.objects) - 1
+        self._notify(SceneChange(SceneChangeKind.STRUCTURE, name_hint=final_name))
         return len(self.objects) - 1
 
     def remove_object(self, index: int) -> None:
@@ -281,6 +347,7 @@ class SceneModel:
             self.active_index = -1
         elif index <= self.active_index:
             self.active_index = max(0, min(self.active_index - 1, len(self.objects) - 1))
+        self._notify(SceneChange(SceneChangeKind.STRUCTURE))
 
     def remove_by_name(self, name: str) -> bool:
         for i, obj in enumerate(self.objects):
@@ -299,9 +366,34 @@ class SceneModel:
         return -1
 
     def set_active(self, index: int) -> None:
-        if not (-1 <= index < len(self.objects)):
+        if not (-1 <= index < len(self.objects)) or index == self.active_index:
             return
         self.active_index = index
+        hint = self.objects[index].name if index >= 0 else None
+        self._notify(SceneChange(SceneChangeKind.ACTIVE, name_hint=hint))
+
+    def replace_all(self, objects: Sequence[SceneObject], active_index: int) -> None:
+        """Swap the whole object list in place (STRUCTURE mutator).
+
+        Keeps this instance's identity — and therefore its subscriptions —
+        intact, so loading a project never orphans a viewer or window hook.
+        """
+        self.objects = list(objects)
+        n = len(self.objects)
+        if n == 0:
+            self.active_index = -1
+        else:
+            self.active_index = min(max(active_index, 0), n - 1)
+        hint = self.objects[self.active_index].name if self.active_index >= 0 else None
+        self._notify(SceneChange(SceneChangeKind.STRUCTURE, name_hint=hint))
+
+    def set_object_geometry(self, index: int, verts: np.ndarray, tris: np.ndarray) -> None:
+        """Replace one object's mesh (STRUCTURE mutator; pose is kept)."""
+        obj = self._resolve(index)
+        if obj is None:
+            return
+        obj.set_geometry(verts, tris)
+        self._notify(SceneChange(SceneChangeKind.STRUCTURE, name_hint=obj.name))
 
     # ------------------------------------------------------------------ #
     # Transforms (default to active object)
@@ -319,6 +411,7 @@ class SceneModel:
             return
         new_M = np.asarray(matrix, dtype=float) @ obj.model_matrix()
         obj.matrix_override = new_M
+        self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
 
     def translate(self, vec: Sequence[float], index: int | None = None) -> None:
         obj = self._resolve(index)
@@ -327,6 +420,7 @@ class SceneModel:
         obj.trans_x += float(vec[0])
         obj.trans_y += float(vec[1])
         obj.trans_z += float(vec[2])
+        self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
 
     def rotate(self, axis: Sequence[float], angle_rad: float, index: int | None = None) -> None:
         obj = self._resolve(index)
@@ -344,6 +438,7 @@ class SceneModel:
         R_inc = np.eye(3) + np.sin(a) * K + (1 - np.cos(a)) * (K @ K)
         new_R = R_inc @ rotation_matrix(obj.rot_x, obj.rot_y, obj.rot_z)
         obj.rot_x, obj.rot_y, obj.rot_z = matrix_to_euler(new_R)
+        self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
 
     def set_rotation(
         self,
@@ -355,12 +450,18 @@ class SceneModel:
         obj = self._resolve(index)
         if obj is None:
             return
+        applied = False
         if rx is not None:
             obj.rot_x = float(rx)
+            applied = True
         if ry is not None:
             obj.rot_y = float(ry)
+            applied = True
         if rz is not None:
             obj.rot_z = float(rz)
+            applied = True
+        if applied:
+            self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
 
     def set_translation(
         self,
@@ -372,12 +473,18 @@ class SceneModel:
         obj = self._resolve(index)
         if obj is None:
             return
+        applied = False
         if tx is not None:
             obj.trans_x = float(tx)
+            applied = True
         if ty is not None:
             obj.trans_y = float(ty)
+            applied = True
         if tz is not None:
             obj.trans_z = float(tz)
+            applied = True
+        if applied:
+            self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
 
     def set_scale(
         self,
@@ -390,12 +497,18 @@ class SceneModel:
         obj = self._resolve(index)
         if obj is None:
             return
+        applied = False
         if sx is not None and float(sx) > 0.0:
             obj.scale_x = float(sx)
+            applied = True
         if sy is not None and float(sy) > 0.0:
             obj.scale_y = float(sy)
+            applied = True
         if sz is not None and float(sz) > 0.0:
             obj.scale_z = float(sz)
+            applied = True
+        if applied:
+            self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
 
     @staticmethod
     def _local_extent(obj: SceneObject) -> np.ndarray:
@@ -441,6 +554,8 @@ class SceneModel:
             scales[i] = float(want) / float(ext)
             applied = True
         obj.scale_x, obj.scale_y, obj.scale_z = scales
+        if applied:
+            self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
         return applied
 
     def get_transform(self, index: int | None = None) -> Transform:
@@ -463,6 +578,7 @@ class SceneModel:
         t = np.array([obj.trans_x, obj.trans_y, obj.trans_z])
         world_z = (R @ obj.verts.T).T[:, 2] + t[2]
         obj.trans_z -= float(world_z.min())
+        self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
 
     def center_active_on_plate(self, index: int | None = None) -> bool:
         """Centre the object's bounding box over the plate origin, resting on Z=0.
@@ -497,6 +613,7 @@ class SceneModel:
             obj.trans_x += dx
             obj.trans_y += dy
             obj.trans_z += dz
+        self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
         return True
 
     def align_face_to_plate(
@@ -579,6 +696,7 @@ class SceneModel:
                                                  float(t_new[1]),
                                                  float(t_new[2]))
         obj.matrix_override = None
+        self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
         return True
 
     # ------------------------------------------------------------------ #
@@ -654,78 +772,6 @@ class SceneModel:
         t, obj_index, tri_index = best
         point = origin + t * direction
         return obj_index, tri_index, point
-
-    # ------------------------------------------------------------------ #
-    # Operations that mutate the object list
-    # ------------------------------------------------------------------ #
-    def _unique_name(self, base: str) -> str:
-        existing = {o.name for o in self.objects}
-        if base not in existing:
-            return base
-        i = 1
-        while f"{base}_{i}" in existing:
-            i += 1
-        return f"{base}_{i}"
-
-    def cut_active_at_z(self, z_height: float) -> list[str]:
-        """Cut the active object's world-space geometry at ``z_height``.
-
-        Replaces the original object with up to two new objects named
-        ``<base>_bottom`` and ``<base>_top`` (already in world coordinates).
-        Returns the list of added object names.
-        """
-        from src.mesh_ops import cut_mesh_at_z
-
-        if not (0 <= self.active_index < len(self.objects)):
-            return []
-        active = self.active_index
-        base_name = self.objects[active].name
-        work = self.objects[active].world_mesh()
-
-        bottom, top = cut_mesh_at_z(work, z_height)
-        self.remove_object(active)
-
-        added: list[str] = []
-        if bottom is not None and len(bottom.vertices):
-            idx = self.add_object(
-                bottom, name=self._unique_name(f"{base_name}_bottom"), auto_align=False
-            )
-            added.append(self.objects[idx].name)
-        if top is not None and len(top.vertices):
-            idx = self.add_object(top, name=self._unique_name(f"{base_name}_top"), auto_align=False)
-            added.append(self.objects[idx].name)
-        return added
-
-    def boolean_active_with(self, other_index: int, kind: str) -> str | None:
-        """Boolean the active object (A) with another loaded object (B).
-
-        Operates in world space so results match what is displayed. Both operand
-        objects are consumed and replaced by a single result named after A.
-        ``kind`` is "difference" (A - B) or "union". Returns the new object's name,
-        or None if the operands are invalid.
-        """
-        from src.mesh_ops import boolean_difference, boolean_union
-
-        active = self.active_index
-        if not (0 <= active < len(self.objects)):
-            return None
-        if other_index == active or not (0 <= other_index < len(self.objects)):
-            return None
-
-        name_a = self.objects[active].name
-        name_b = self.objects[other_index].name
-
-        mesh_a = self.objects[active].world_mesh()
-        mesh_b = self.objects[other_index].world_mesh()
-        func = boolean_difference if kind == "difference" else boolean_union
-        result = func(mesh_a, mesh_b)
-
-        # Remove operands by name (order-independent), then add the combined part.
-        self.remove_by_name(name_a)
-        self.remove_by_name(name_b)
-        idx = self.add_object(result, name=self._unique_name(name_a), auto_align=False)
-        return self.objects[idx].name
-
 
     # ------------------------------------------------------------------ #
     # Project persistence (.stlproj zip bundle)
