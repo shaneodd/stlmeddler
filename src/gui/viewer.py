@@ -20,7 +20,7 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QLabel, QOpenGLWidget
 
 from .camera import CameraState, clamp_zoom, plate_metrics
-from .picking import screen_to_world_ray
+from .picking import screen_to_world_ray, snap_to_vertex
 from .scene import SceneModel
 
 if TYPE_CHECKING:  # static-analysis-only imports
@@ -284,17 +284,6 @@ class MeshViewer(QOpenGLWidget):
             self.measure_done.emit()
             self.update()
 
-    @staticmethod
-    def _snap_to_vertex(
-        hit: np.ndarray, tri_verts: np.ndarray, threshold: float
-    ) -> np.ndarray:
-        """Snap a hit point to the nearest triangle corner within ``threshold``."""
-        distances = np.linalg.norm(tri_verts - hit, axis=1)
-        nearest = int(np.argmin(distances))
-        if threshold > 0.0 and distances[nearest] <= threshold:
-            return np.asarray(tri_verts[nearest], dtype=float)
-        return np.asarray(hit, dtype=float)
-
     def _pick_point(self, x_px: int, y_px: int) -> np.ndarray | None:
         """World point under the cursor, snapped to a nearby mesh vertex."""
         ray = self._ray_at(x_px, y_px)
@@ -308,7 +297,7 @@ class MeshViewer(QOpenGLWidget):
         world = self.scene.transformed_vertices(obj_index)
         tri_verts = world[tri_idx]
         threshold = 10.0 * self.camera.world_per_pixel(self.height())
-        return self._snap_to_vertex(point, tri_verts, threshold)
+        return snap_to_vertex(point, tri_verts, threshold)
 
     def _measure_click(self, x_px: int, y_px: int) -> None:
         """Handle a click while measuring: set A, then B, then restart."""

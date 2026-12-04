@@ -5,6 +5,7 @@ from src.gui.picking import (
     ray_aabb,
     ray_triangles_nearest,
     screen_to_world_ray,
+    snap_to_vertex,
 )
 
 
@@ -86,3 +87,25 @@ def test_ray_aabb_hit_and_miss():
     bmax = np.array([1.0, 1.0, 1.0])
     assert ray_aabb(np.array([0.0, 0.0, 5.0]), np.array([0.0, 0.0, -1.0]), bmin, bmax)
     assert not ray_aabb(np.array([9.0, 9.0, 5.0]), np.array([0.0, 0.0, -1.0]), bmin, bmax)
+
+
+# --------------------------------------------------------------------- #
+# Vertex snapping (measure mode helper)
+# --------------------------------------------------------------------- #
+
+def test_snap_to_vertex_snaps_near_corner():
+    tri = np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0]], dtype=float)
+    snapped = snap_to_vertex(np.array([0.05, 0.05, 0.0]), tri, threshold=0.2)
+    assert np.allclose(snapped, [0, 0, 0])
+
+
+def test_snap_to_vertex_keeps_raw_point_when_far():
+    tri = np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0]], dtype=float)
+    raw = snap_to_vertex(np.array([0.7, 0.7, 0.0]), tri, threshold=0.2)
+    assert np.allclose(raw, [0.7, 0.7, 0.0])
+
+
+def test_snap_to_vertex_zero_threshold_keeps_point():
+    tri = np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0]], dtype=float)
+    point = np.array([0.01, 0.01, 0.0])
+    assert np.allclose(snap_to_vertex(point, tri, threshold=0.0), point)

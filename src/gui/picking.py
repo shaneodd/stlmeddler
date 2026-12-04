@@ -133,3 +133,17 @@ def ray_triangles_nearest(
     hit_indices = np.flatnonzero(hit)
     best = hit_indices[np.argmin(t[hit_indices])]
     return float(t[best]), int(best)
+
+
+def snap_to_vertex(point: np.ndarray, tri_verts: np.ndarray, threshold: float) -> np.ndarray:
+    """Snap a surface point to the nearest triangle corner within ``threshold``.
+
+    Pure geometry (no camera): measure mode uses this so clicks land exactly on
+    mesh corners when the cursor is close enough to one; otherwise the raw hit
+    point is returned unchanged.
+    """
+    distances = np.linalg.norm(tri_verts - point, axis=1)
+    nearest = int(np.argmin(distances))
+    if threshold > 0.0 and distances[nearest] <= threshold:
+        return np.asarray(tri_verts[nearest], dtype=float)
+    return np.asarray(point, dtype=float)

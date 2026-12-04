@@ -45,22 +45,6 @@ def _viewer(qapp):
     return viewer
 
 
-def test_snap_to_vertex_snaps_near_corner():
-    from src.gui.viewer import MeshViewer
-
-    tri = np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0]], dtype=float)
-    snapped = MeshViewer._snap_to_vertex(np.array([0.05, 0.05, 0.0]), tri, threshold=0.2)
-    assert np.allclose(snapped, [0, 0, 0])
-
-
-def test_snap_to_vertex_keeps_raw_point_when_far():
-    from src.gui.viewer import MeshViewer
-
-    tri = np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0]], dtype=float)
-    raw = MeshViewer._snap_to_vertex(np.array([0.7, 0.7, 0.0]), tri, threshold=0.2)
-    assert np.allclose(raw, [0.7, 0.7, 0.0])
-
-
 def test_measure_state_machine(qapp):
     viewer = _viewer(qapp)
     viewer.add_object(_box(), name="box", auto_align=False)
