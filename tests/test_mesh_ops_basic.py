@@ -7,7 +7,7 @@ def test_ensure_normals_adds_normals():
     """Test that normals are added when missing."""
     import open3d as o3d
 
-    from src.mesh_ops import ensure_normals
+    from src.mesh_boolean import ensure_normals
 
     verts = np.array([
         [0, 0, 0], [1, 0, 0], [1, 1, 0]
@@ -30,7 +30,7 @@ def test_ensure_normals_preserves_existing():
     """Test that existing normals are preserved."""
     import open3d as o3d
 
-    from src.mesh_ops import ensure_normals
+    from src.mesh_boolean import ensure_normals
 
     verts = np.array([
         [0, 0, 0], [1, 0, 0], [1, 1, 0]
@@ -57,13 +57,14 @@ def test_ensure_normals_preserves_existing():
 def _broken_fixture():
     from pathlib import Path
 
-    from src.mesh_ops import load_mesh
+    from src.mesh_io import load_mesh
 
     return load_mesh(str(Path(__file__).parent / "fixtures" / "test_cube_broken.stl"))
 
 
 def test_health_valid_primitive_has_no_problems():
-    from src.mesh_ops import create_primitive, mesh_health
+    from src.mesh_repair import mesh_health
+    from src.primitives import create_primitive
 
     report = mesh_health(create_primitive("cube", size=1.0))
     assert report.ok
@@ -72,7 +73,7 @@ def test_health_valid_primitive_has_no_problems():
 
 
 def test_health_detects_broken_fixture():
-    from src.mesh_ops import mesh_health
+    from src.mesh_repair import mesh_health
 
     report = mesh_health(_broken_fixture())
     assert not report.ok
@@ -86,7 +87,7 @@ def test_health_counts_duplicate_and_degenerate_faces():
 
     import numpy as np
 
-    from src.mesh_ops import mesh_health
+    from src.mesh_repair import mesh_health
 
     verts = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=float)
     tris = np.array([[0, 1, 2], [0, 1, 2], [0, 1, 3], [0, 0, 1]])  # dup, ok, ok, degenerate
@@ -101,7 +102,7 @@ def test_health_empty_mesh():
 
     import numpy as np
 
-    from src.mesh_ops import mesh_health
+    from src.mesh_repair import mesh_health
 
     empty = SimpleNamespace(vertices=np.empty((0, 3)), triangles=np.empty((0, 3), dtype=int))
     report = mesh_health(empty)
@@ -114,7 +115,7 @@ def test_health_components():
 
     import numpy as np
 
-    from src.mesh_ops import mesh_health
+    from src.mesh_repair import mesh_health
 
     verts = np.array(
         [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1],
@@ -127,7 +128,8 @@ def test_health_components():
 
 
 def test_health_self_intersection_skip():
-    from src.mesh_ops import create_primitive, mesh_health
+    from src.mesh_repair import mesh_health
+    from src.primitives import create_primitive
 
     cube = create_primitive("cube", size=1.0)
     skipped = mesh_health(cube, check_self_intersections=False)
@@ -140,7 +142,8 @@ def test_health_self_intersection_skip():
 
 
 def test_is_watertight_helper():
-    from src.mesh_ops import create_primitive, is_watertight
+    from src.mesh_repair import is_watertight
+    from src.primitives import create_primitive
 
     assert is_watertight(create_primitive("cube", size=1.0))
     assert not is_watertight(_broken_fixture())

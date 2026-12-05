@@ -26,7 +26,7 @@ from .picking import ray_aabb, ray_triangles_nearest
 if TYPE_CHECKING:  # imported for static analysis only, never at runtime here
     import open3d as o3d
 
-    from src.mesh_ops import MeshLike
+    from src.mesh_like import MeshLike
 
     type TriangleMesh = "o3d.geometry.TriangleMesh"
 

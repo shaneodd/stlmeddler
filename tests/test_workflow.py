@@ -4,7 +4,7 @@
 
 def test_primitive_creation_workflow():
     """Test creating a primitive through the workflow."""
-    from src.mesh_ops import create_primitive
+    from src.primitives import create_primitive
 
     # Create all primitive types
     cube = create_primitive("cube", size=1.0)
@@ -20,7 +20,8 @@ def test_primitive_creation_workflow():
 
 def test_boolean_workflow():
     """Test boolean operations workflow."""
-    from src.mesh_ops import boolean_difference, boolean_union, create_primitive
+    from src.mesh_boolean import boolean_difference, boolean_union
+    from src.primitives import create_primitive
 
     # Create meshes
     cube1 = create_primitive("cube", size=2.0)
@@ -39,7 +40,8 @@ def test_file_operations_workflow():
     """Test file save/load workflow."""
     import tempfile
 
-    from src.mesh_ops import create_primitive, load_mesh, save_mesh
+    from src.mesh_io import load_mesh, save_mesh
+    from src.primitives import create_primitive
 
     # Create a mesh and save it
     cube = create_primitive("cube", size=1.0)

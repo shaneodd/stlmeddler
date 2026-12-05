@@ -2,7 +2,7 @@
 
 Shows only the dimensions relevant to the chosen shape (cube -> size; sphere -> radius;
 cylinder/cone -> radius + height). The shape->params mapping is delegated to the pure,
-tested :func:`src.mesh_ops.primitive_kwargs`; this module is thin Qt glue.
+tested :func:`src.primitives.primitive_kwargs`; this module is thin Qt glue.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
 )
 
-from src.mesh_ops import primitive_kwargs
+from src.primitives import primitive_kwargs
 
 
 def _spin(value: float) -> QDoubleSpinBox:

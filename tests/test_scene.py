@@ -12,7 +12,7 @@ import pytest
 
 
 def _cube(size=1.0):
-    from src.mesh_ops import create_primitive
+    from src.primitives import create_primitive
     return create_primitive("cube", size=size)
 
 
@@ -20,7 +20,7 @@ def _cube(size=1.0):
 # Cut / boolean application (the composition MainWindow performs)
 #
 # The scene no longer owns composite cut/boolean methods: the GUI runs pure
-# mesh_ops on a worker thread and applies results through notifying mutators.
+# the mesh modules on a worker thread and applies results through notifying mutators.
 # These helpers mirror that flow so the behavioral contract stays pinned at
 # the model level without Qt.
 # --------------------------------------------------------------------- #
@@ -36,7 +36,7 @@ def _unique_name(m, base):
 
 def _apply_cut(m, z_height):
     """Cut the active object at ``z_height``; returns added names."""
-    from src.mesh_ops import cut_mesh_at_z
+    from src.mesh_boolean import cut_mesh_at_z
 
     obj = m.objects[m.active_index]
     base_name = obj.name
@@ -57,7 +57,7 @@ def _apply_boolean(m, other_index, kind):
 
     Invalid operands return None with the scene unchanged.
     """
-    from src.mesh_ops import boolean_difference, boolean_union
+    from src.mesh_boolean import boolean_difference, boolean_union
 
     active = m.active_index
     if not (0 <= active < len(m.objects)):
@@ -209,7 +209,7 @@ def test_cut_outside_bounds_yields_single_part():
 # --------------------------------------------------------------------- #
 def test_export_reflects_transformed_arrangement():
     from src.gui.scene import SceneModel
-    from src.mesh_ops import load_mesh, save_mesh
+    from src.mesh_io import load_mesh, save_mesh
 
     s = SceneModel()
     s.add_object(_cube(size=1.0), name="A")
@@ -1012,7 +1012,7 @@ def test_load_project_rejects_zip_bomb_budget(tmp_path, monkeypatch):
     """
     import src.gui.scene as scene_mod
     from src.gui.scene import SceneModel
-    from src.mesh_ops import create_primitive
+    from src.primitives import create_primitive
 
     path = tmp_path / "bomb.stlproj"
     m = SceneModel()

@@ -5,7 +5,8 @@ from pathlib import Path
 
 def test_save_mesh_stl():
     """Test saving a mesh to STL format."""
-    from src.mesh_ops import create_primitive, save_mesh
+    from src.mesh_io import save_mesh
+    from src.primitives import create_primitive
 
     cube = create_primitive("cube", size=1.0)
 
@@ -20,7 +21,8 @@ def test_save_mesh_stl():
 
 def test_save_mesh_obj():
     """Test saving a mesh to OBJ format."""
-    from src.mesh_ops import create_primitive, save_mesh
+    from src.mesh_io import save_mesh
+    from src.primitives import create_primitive
 
     sphere = create_primitive("sphere", radius=1.0)
 
@@ -35,7 +37,8 @@ def test_save_mesh_obj():
 
 def test_save_mesh_3mf():
     """Test saving a mesh to 3MF format."""
-    from src.mesh_ops import create_primitive, save_mesh
+    from src.mesh_io import save_mesh
+    from src.primitives import create_primitive
 
     cylinder = create_primitive("cylinder", radius=0.5, height=2.0)
 
@@ -50,7 +53,8 @@ def test_save_mesh_3mf():
 
 def test_save_mesh_missing_normals():
     """Test that saving auto-computes missing normals."""
-    from src.mesh_ops import create_primitive, save_mesh
+    from src.mesh_io import save_mesh
+    from src.primitives import create_primitive
 
     cube = create_primitive("cube", size=1.0)
     cube.vertex_normals.clear()

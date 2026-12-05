@@ -37,7 +37,7 @@ def _as_o3d(verts: np.ndarray, faces: np.ndarray):
 
 def test_repair_fills_single_hole():
     """Removing one cube face leaves a triangular hole; repair must re-seal it."""
-    from src.mesh_ops import mesh_health, repair_mesh
+    from src.mesh_repair import mesh_health, repair_mesh
 
     verts, faces = _cube_arrays()
     broken = _as_o3d(verts, np.delete(faces, 2, axis=0))  # drop [4,5,6] -> top hole
@@ -56,14 +56,14 @@ def test_repair_splits_bowtie_holes_at_shared_vertex():
     triangular boundary loops that meet at vertex 5 - a degree-4 branch vertex.
     Repair must cap them as two separate holes and restore the closed cube.
     """
-    from src.mesh_ops import mesh_health, repair_mesh
+    from src.mesh_repair import mesh_health, repair_mesh
 
     verts, faces = _cube_arrays()
     dropped = ([4, 5, 6], [0, 1, 5])  # top + front triangles sharing vertex 5
     keep = [i for i, f in enumerate(faces) if not any((f == d).all() for d in dropped)]
     broken = _as_o3d(verts, faces[keep])
 
-    from src.mesh_ops import _boundary_loops
+    from src.mesh_repair import _boundary_loops
 
     loops = _boundary_loops(verts, faces[keep])
     assert len(loops) == 2  # split at the shared vertex, not one tangled ring
@@ -77,7 +77,8 @@ def test_repair_splits_bowtie_holes_at_shared_vertex():
 
 def test_repair_valid_mesh_is_a_no_op():
     """An already-valid mesh passes through with identical geometry."""
-    from src.mesh_ops import create_primitive, repair_mesh
+    from src.mesh_repair import repair_mesh
+    from src.primitives import create_primitive
 
     cube = create_primitive("cube", size=2.0)
     repaired = repair_mesh(cube)
@@ -87,7 +88,7 @@ def test_repair_valid_mesh_is_a_no_op():
 
 def test_repair_removes_degenerate_and_duplicate_faces():
     """Zero-area and duplicated faces are dropped while the holes get capped."""
-    from src.mesh_ops import mesh_health, repair_mesh
+    from src.mesh_repair import mesh_health, repair_mesh
 
     verts, faces = _cube_arrays()
     keep = [i for i, f in enumerate(faces) if not (f == [4, 5, 6]).all()]
@@ -106,7 +107,7 @@ def test_repair_removes_degenerate_and_duplicate_faces():
 
 
 def test_repair_empty_mesh_does_not_crash():
-    from src.mesh_ops import repair_mesh
+    from src.mesh_repair import repair_mesh
 
     empty = _as_o3d(np.empty((0, 3)), np.empty((0, 3), dtype=np.uint32))
     repaired = repair_mesh(empty)
@@ -116,7 +117,7 @@ def test_repair_empty_mesh_does_not_crash():
 
 def test_repair_flips_inverted_shell():
     """A closed but inside-out cube gets positive volume without new faces."""
-    from src.mesh_ops import mesh_health, repair_mesh
+    from src.mesh_repair import mesh_health, repair_mesh
 
     verts, faces = _cube_arrays()
     inverted = _as_o3d(verts, faces[:, ::-1])

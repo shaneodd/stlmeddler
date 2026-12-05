@@ -29,7 +29,7 @@ def _window_with_cube(qapp):
     from PyQt5.QtWidgets import QWidget
 
     from src.gui.scene import SceneModel
-    from src.mesh_ops import create_primitive
+    from src.primitives import create_primitive
 
     window = QWidget()
     scene = SceneModel()
@@ -56,17 +56,17 @@ def _spy_local_mesh(monkeypatch) -> list[int]:
 
 
 def _spy_worker_call(monkeypatch, func_name: str) -> list[tuple[int, object]]:
-    """Wrap a src.mesh_ops function to record ``(thread ident, argument)``."""
-    import src.mesh_ops as mesh_ops
+    """Wrap a ``src.mesh_repair`` function to record ``(thread ident, argument)``."""
+    import src.mesh_repair as mesh_repair
 
     calls: list[tuple[int, object]] = []
-    real = getattr(mesh_ops, func_name)
+    real = getattr(mesh_repair, func_name)
 
     def spy(mesh):
         calls.append((threading.get_ident(), mesh))
         return real(mesh)
 
-    monkeypatch.setattr(mesh_ops, func_name, spy)
+    monkeypatch.setattr(mesh_repair, func_name, spy)
     return calls
 
 
@@ -124,7 +124,7 @@ def test_repair_snapshots_on_gui_thread_and_applies_via_scene(qapp, monkeypatch)
 
     from PyQt5.QtWidgets import QMessageBox
 
-    import src.mesh_ops as mesh_ops
+    import src.mesh_repair as mesh_repair
 
     window, scene = _window_with_cube(qapp)
     index = scene.active_index
@@ -138,7 +138,7 @@ def test_repair_snapshots_on_gui_thread_and_applies_via_scene(qapp, monkeypatch)
     # Canned healthy verdict keeps the apply path deterministic; the repair
     # maths is tested in test_mesh_repair.py.
     monkeypatch.setattr(
-        mesh_ops, "mesh_health",
+        mesh_repair, "mesh_health",
         lambda mesh: SimpleNamespace(ok=True, components=1, volume=2.0, problems=[]),
     )
     infos = []

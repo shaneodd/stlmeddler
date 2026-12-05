@@ -1,40 +1,25 @@
-"""
-Mesh operations module for STL/OBJ processing.
-Provides functions for loading and saving meshes, boolean difference/union using
-trimesh, primitive generation via Open3D, and mesh validity reporting.
+"""Mesh health and repair on raw arrays.
+
+One verdict about a mesh's printability (:func:`mesh_health` → ``MeshHealth``),
+a fast watertight probe, and the user-initiated :func:`repair_mesh`. The
+backends — trimesh topology, Open3D manifold checks, mapbox-earcut cap
+triangulation — are private to this module.
 """
 
 from __future__ import annotations
 
-import contextlib
 from dataclasses import dataclass
-from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+from src.mesh_like import MeshLike
 
 if TYPE_CHECKING:  # imported for static analysis only, never at runtime here
     import open3d as o3d
 
     type TriangleMesh = "o3d.geometry.TriangleMesh"
-
-
-class MeshLike(Protocol):
-    """Minimal structural contract consumed by the boolean helpers.
-
-    Anything exposing ``.vertices`` / ``.triangles`` arrays (an Open3D
-    TriangleMesh, a frozen :class:`src.mesh_like.MeshArrays`, or any other
-    lightweight adapter) is a valid boolean operand. The members are declared
-    read-only: the helpers only ever consume them, so immutable adapters
-    satisfy the protocol too.
-    """
-
-    @property
-    def vertices(self) -> Any: ...
-
-    @property
-    def triangles(self) -> Any: ...
 
 # Heavy third-party imports are loaded lazily via the _load_* helpers below so
 # importing this module stays cheap and optional dependencies stay optional.
@@ -47,15 +32,6 @@ def _load_open3d() -> ModuleType:
     except ImportError as e:
         raise RuntimeError("Open3D is required for mesh operations") from e
 
-# Helper to ensure vertex normals are present
-def ensure_normals(mesh: TriangleMesh) -> TriangleMesh:
-    """Compute vertex normals if they are missing.
-    Open3D STL export requires normals; this function makes sure they exist.
-    Returns the same mesh (modified in-place).
-    """
-    if not mesh.has_vertex_normals():
-        mesh.compute_vertex_normals()
-    return mesh
 
 def _load_trimesh() -> ModuleType:
     try:
@@ -64,252 +40,13 @@ def _load_trimesh() -> ModuleType:
     except ImportError as e:
         raise RuntimeError("trimesh is required for mesh operations") from e
 
+
 def _load_mapbox_earcut() -> ModuleType:
     try:
         import mapbox_earcut
         return mapbox_earcut
     except ImportError as e:
         raise RuntimeError("mapbox-earcut is required to fill mesh holes") from e
-
-def _as_volume(
-    trimesh_module: ModuleType, vertices: np.ndarray, faces: np.ndarray
-) -> Any:
-    """Build a trimesh mesh with consistent outward winding so it qualifies as a volume.
-
-    Boolean engines (manifold3d) reject operands that are not watertight volumes; this
-    welds duplicate vertices and repairs winding, raising a clear error if still unusable.
-    """
-    tri = trimesh_module.Trimesh(vertices=vertices, faces=faces, process=False)
-    tri.merge_vertices()
-    trimesh_module.repair.fix_normals(tri)
-    if not tri.is_volume:
-        raise ValueError(
-            "Boolean operands must be watertight volumes; a mesh could not be repaired "
-            f"(watertight={tri.is_watertight}, winding_consistent={tri.is_winding_consistent})."
-        )
-    return tri
-
-# Budgets for untrusted files handed to load_mesh; see its docstring.
-_MAX_MESH_FILE_BYTES = 1024 * 1024 * 1024   # 1 GiB on disk (binary STL is ~50 B/tri)
-_MAX_MESH_VERTICES = 5_000_000              # generous vs. real scans (~1e6), bounds DoS
-_MAX_MESH_TRIANGLES = 10_000_000
-
-def load_mesh(file_path: str) -> TriangleMesh:
-    """Load a mesh from STL or OBJ using Open3D.
-
-    Returns an Open3D TriangleMesh object. The file is untrusted input, so it
-    is bounded twice: on disk before parsing (a multi-gigabyte file would be
-    swallowed whole by the native reader) and on vertex/triangle counts after
-    (huge meshes wedge rendering and boolean ops in C++ code that cannot be
-    interrupted). Both limits sit far above any realistic scan.
-    """
-    try:
-        size = Path(file_path).stat().st_size
-    except OSError as e:
-        raise ValueError(f"Failed to load mesh from {file_path}: {e}") from e
-    if size > _MAX_MESH_FILE_BYTES:
-        raise ValueError(
-            f"Mesh file is too large ({size / 2**20:.0f} MiB; limit "
-            f"{_MAX_MESH_FILE_BYTES // 2**20} MiB)"
-        )
-    o3d = _load_open3d()
-    mesh = o3d.io.read_triangle_mesh(file_path)
-    if not mesh.has_vertices():
-        raise ValueError(f"Failed to load mesh from {file_path}")
-    n_verts, n_tris = len(mesh.vertices), len(mesh.triangles)
-    if n_verts > _MAX_MESH_VERTICES or n_tris > _MAX_MESH_TRIANGLES:
-        raise ValueError(
-            f"Mesh is too large ({n_verts:,} vertices / {n_tris:,} triangles; limits "
-            f"{_MAX_MESH_VERTICES:,} / {_MAX_MESH_TRIANGLES:,})"
-        )
-    return mesh
-
-def save_mesh(mesh: TriangleMesh, file_path: str) -> None:
-    """Save a TriangleMesh to STL/OBJ/3MF.
-    The output format is inferred from the extension.
-    """
-    o3d = _load_open3d()
-    # Compute vertex normals unconditionally before saving (Open3D requires them)
-    mesh.compute_vertex_normals()
-    ext = Path(file_path).suffix.lower()
-    if ext == ".stl":
-        o3d.io.write_triangle_mesh(file_path, mesh)
-    elif ext == ".obj":
-        # Open3D can write OBJ directly; ensure normals are present as well
-        mesh.compute_vertex_normals()  # redundant but safe
-        o3d.io.write_triangle_mesh(file_path, mesh)
-    elif ext == ".3mf":
-        # Use trimesh fallback for 3MF export
-        try:
-            trimesh = _load_trimesh()
-            tri = trimesh.Trimesh(
-                vertices=np.asarray(mesh.vertices), faces=np.asarray(mesh.triangles)
-            )
-            tri.export(file_path)
-        except Exception as e:
-            raise RuntimeError(f"Export to 3MF failed: {e}") from e
-    else:
-        raise ValueError(f"Unsupported output format: {ext}")
-
-def boolean_difference(mesh_a: MeshLike, mesh_b: MeshLike) -> TriangleMesh:
-    """Compute Boolean difference (mesh_a minus mesh_b) using trimesh.
-    Returns a new Open3D TriangleMesh.
-    """
-    trimesh = _load_trimesh()
-    tri_a = _as_volume(trimesh, np.asarray(mesh_a.vertices), np.asarray(mesh_a.triangles))
-    tri_b = _as_volume(trimesh, np.asarray(mesh_b.vertices), np.asarray(mesh_b.triangles))
-    result = tri_a.difference(tri_b)
-    o3d = _load_open3d()
-    new_mesh = o3d.geometry.TriangleMesh()
-    new_mesh.vertices = o3d.utility.Vector3dVector(result.vertices)
-    new_mesh.triangles = o3d.utility.Vector3iVector(result.faces)
-    return new_mesh
-
-def boolean_union(mesh_a: MeshLike, mesh_b: MeshLike) -> TriangleMesh:
-    """Compute Boolean union of two meshes using trimesh.
-    Returns a new Open3D TriangleMesh.
-    """
-    trimesh = _load_trimesh()
-    tri_a = _as_volume(trimesh, np.asarray(mesh_a.vertices), np.asarray(mesh_a.triangles))
-    tri_b = _as_volume(trimesh, np.asarray(mesh_b.vertices), np.asarray(mesh_b.triangles))
-    result = tri_a.union(tri_b)
-    o3d = _load_open3d()
-    new_mesh = o3d.geometry.TriangleMesh()
-    new_mesh.vertices = o3d.utility.Vector3dVector(result.vertices)
-    new_mesh.triangles = o3d.utility.Vector3iVector(result.faces)
-    return new_mesh
-
-def create_primitive(shape: str, **kwargs: float) -> TriangleMesh:
-    """Generate a primitive shape mesh using Open3D.
-
-    Args:
-        shape: Primitive type - 'cube', 'sphere', 'cylinder', or 'cone'.
-        **kwargs: Shape parameters (size, radius, height).
-
-    Returns:
-        TriangleMesh with the requested primitive geometry.
-
-    Raises:
-        ValueError: If an unsupported shape is specified.
-
-    Example:
-        >>> cube = create_primitive("cube", size=2.0)
-        >>> sphere = create_primitive("sphere", radius=1.0)
-    """
-    o3d = _load_open3d()
-    if shape == "cube":
-        size = kwargs.get("size", 1.0)
-        mesh = o3d.geometry.TriangleMesh.create_box(width=size, height=size, depth=size)
-    elif shape == "sphere":
-        radius = kwargs.get("radius", 1.0)
-        mesh = o3d.geometry.TriangleMesh.create_sphere(radius=radius)
-    elif shape == "cylinder":
-        radius = kwargs.get("radius", 1.0)
-        height = kwargs.get("height", 2.0)
-        mesh = o3d.geometry.TriangleMesh.create_cylinder(radius=radius, height=height)
-    elif shape == "cone":
-        radius = kwargs.get("radius", 1.0)
-        height = kwargs.get("height", 2.0)
-        mesh = o3d.geometry.TriangleMesh.create_cone(radius=radius, height=height)
-    else:
-        raise ValueError(f"Unsupported primitive shape: {shape}")
-    return mesh
-
-
-def primitive_kwargs(
-    shape: str, size: float = 1.0, radius: float = 1.0, height: float = 2.0
-) -> dict[str, float]:
-    """Map a shape + user parameters to :func:`create_primitive` keyword arguments.
-
-    Only the dimensions relevant to ``shape`` are returned (cube->size; sphere->radius;
-    cylinder/cone->radius+height). Raises ValueError for an unsupported shape or a
-    non-positive dimension.
-    """
-    if shape == "cube":
-        params = {"size": size}
-    elif shape == "sphere":
-        params = {"radius": radius}
-    elif shape in ("cylinder", "cone"):
-        params = {"radius": radius, "height": height}
-    else:
-        raise ValueError(f"Unsupported primitive shape: {shape}")
-    if any(value <= 0 for value in params.values()):
-        raise ValueError("Primitive dimensions must be positive")
-    return params
-
-def cut_mesh_at_z(
-    mesh: MeshLike, z_height: float
-) -> tuple[MeshLike | None, MeshLike | None]:
-    """Cut a mesh horizontally at the given Z height.
-
-    Watertight volumes are cut by boolean-intersecting them with oversized
-    boxes (manifold3d engine, the same path as the Boolean menu). Those caps
-    are exact and, unlike trimesh's slicer, free of zero-area sliver faces
-    when the cross-section has collinear cut vertices (washers, tubes and
-    prisms whose walls are diagonally triangulated, toroids, ...). Meshes
-    that are not watertight volumes fall back to trimesh
-    ``slice_mesh_plane``, which keeps working on open surfaces.
-    """
-    import open3d as o3d
-    import trimesh
-    from trimesh import intersections
-
-    tri_mesh = trimesh.Trimesh(
-        vertices=np.asarray(mesh.vertices).copy(),
-        faces=np.asarray(mesh.triangles).copy()
-    )
-
-    z_coords = np.asarray(tri_mesh.vertices)[:, 2]
-
-    all_below = np.all(z_coords <= z_height)
-    all_above = np.all(z_coords >= z_height)
-
-    if all_below:
-        return (mesh, None)
-    if all_above:
-        return (None, mesh)
-
-    def to_open3d(verts: np.ndarray, faces: np.ndarray) -> TriangleMesh | None:
-        if verts is None or len(verts) == 0:
-            return None
-        mesh = o3d.geometry.TriangleMesh()
-        mesh.vertices = o3d.utility.Vector3dVector(verts)
-        mesh.triangles = o3d.utility.Vector3iVector(faces)
-        ensure_normals(mesh)
-        return mesh
-
-    def from_trimesh(tri_geom: Any | None) -> TriangleMesh | None:
-        """Convert a boolean/slice half to Open3D with consistent outward winding."""
-        if tri_geom is None or len(np.asarray(tri_geom.faces)) == 0:
-            return None
-        with contextlib.suppress(Exception):  # best-effort winding repair
-            trimesh.repair.fix_normals(tri_geom)
-        return to_open3d(np.asarray(tri_geom.vertices).copy(), np.asarray(tri_geom.faces).copy())
-
-    # Primary path: robust boolean against half-space boxes.
-    try:
-        vol = _as_volume(trimesh, np.asarray(tri_mesh.vertices), np.asarray(tri_mesh.faces))
-        lo = vol.vertices.min(axis=0)
-        hi = vol.vertices.max(axis=0)
-        big = 10.0 * max(float((hi - lo).max()), 1.0)
-        cx, cy = float((lo[0] + hi[0]) / 2.0), float((lo[1] + hi[1]) / 2.0)
-        below = trimesh.creation.box(extents=[big, big, z_height - (float(lo[2]) - big)])
-        below.apply_translation([cx, cy, (float(lo[2]) - big + z_height) / 2.0])
-        above = trimesh.creation.box(extents=[big, big, (float(hi[2]) + big) - z_height])
-        above.apply_translation([cx, cy, (z_height + float(hi[2]) + big) / 2.0])
-        bottom = from_trimesh(vol.intersection(below))
-        top = from_trimesh(vol.intersection(above))
-        if bottom is not None or top is not None:
-            return (bottom, top)
-    except Exception:  # boolean engine unusable (e.g. not a watertight volume)
-        pass
-
-    # Fallback: trimesh slicer with capped halves; works on open surfaces but
-    # its capping can leave zero-area sliver faces on collinear cross-sections.
-    top_tri = intersections.slice_mesh_plane(tri_mesh, [0, 0, 1], [0, 0, z_height], None, True)
-    bottom_tri = intersections.slice_mesh_plane(tri_mesh, [0, 0, -1], [0, 0, z_height], None, True)
-
-    return (from_trimesh(bottom_tri), from_trimesh(top_tri))
 
 
 def is_watertight(mesh: Any) -> bool:

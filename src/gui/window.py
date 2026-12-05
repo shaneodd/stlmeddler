@@ -381,7 +381,7 @@ class MainWindow(QMainWindow):
         if self.viewer.scene.active_index < 0:
             QMessageBox.warning(self, "Warning", "Select an object first.")
             return
-        from src.mesh_ops import mesh_health
+        from src.mesh_repair import mesh_health
 
         obj = self.viewer.scene.get_objects()[self.viewer.scene.active_index]
         work = obj.local_mesh()  # snapshot on the GUI thread for the worker
@@ -431,7 +431,7 @@ class MainWindow(QMainWindow):
 
     def _repair_active_object(self, index: int) -> None:
         """Run repair_mesh on the object at ``index`` and apply it via the scene."""
-        from src.mesh_ops import mesh_health, repair_mesh
+        from src.mesh_repair import mesh_health, repair_mesh
 
         obj = self.viewer.scene.get_objects()[index]
         work = obj.local_mesh()  # snapshot on the GUI thread for the worker
@@ -476,7 +476,8 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            from src.mesh_ops import is_watertight, load_mesh
+            from src.mesh_io import load_mesh
+            from src.mesh_repair import is_watertight
             mesh = run_busy(
                 self, f"Loading {Path(path).name}\u2026", lambda: load_mesh(path)
             )
@@ -503,7 +504,7 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            from src.mesh_ops import save_mesh
+            from src.mesh_io import save_mesh
             merged = self.viewer.scene.merged_mesh()
             save_mesh(merged, path)
             QMessageBox.information(self, "Saved", f"Mesh saved to {path}")
@@ -674,7 +675,7 @@ class MainWindow(QMainWindow):
             return
         shape, kwargs = dialog.values()
         try:
-            from src.mesh_ops import create_primitive as make_primitive
+            from src.primitives import create_primitive as make_primitive
             mesh = make_primitive(shape, **kwargs)
             name = self._unique_name(shape)
             self.viewer.scene.add_object(mesh, name=name)  # STRUCTURE refreshes UI
@@ -711,7 +712,7 @@ class MainWindow(QMainWindow):
         if not ok or not other_name:
             return
         try:
-            from src.mesh_ops import boolean_difference, boolean_union
+            from src.mesh_boolean import boolean_difference, boolean_union
 
             other_index = scene.get_index(other_name)
             # Snapshot the operands as detached world-space meshes on the GUI
@@ -747,7 +748,7 @@ class MainWindow(QMainWindow):
             return
         z_height = self.cut_z_spin.value()
         try:
-            from src.mesh_ops import cut_mesh_at_z
+            from src.mesh_boolean import cut_mesh_at_z
 
             obj = scene.get_objects()[scene.active_index]
             base_name = obj.name
