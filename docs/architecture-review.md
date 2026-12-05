@@ -15,7 +15,7 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 | 4 | Give SceneObject behaviour, not a dict | Strong | **Done — built 2026-12-02** |
 | 5 | Narrow the review dialog to a decision | Worth exploring | Folds into #1 |
 | 6 | Split mesh_ops: three contracts, one name | Worth exploring | Open |
-| 7 | Make run_busy's contract mechanical | Worth exploring | Open (race inferred, not reproduced) |
+| 7 | Make run_busy's contract mechanical | Worth exploring | **Done — built 2026-12-05** |
 | 8 | One error dialect instead of five | Worth exploring | Bundle with #1/#3 |
 
 **Suggested order:** 1 (+5) → 3 → 4 → 2 → 7 → 6, with 8 woven into 1 and 3 as each touched interface is reshaped.
@@ -181,12 +181,21 @@ Covered by Candidate 1's Review seam. Extra steps tracked there: drop `redetect_
 
 ---
 
-## Candidate 7 — Make run_busy's contract mechanical
+## Candidate 7 — Make run_busy's contract mechanical ✅ Built 2026-12-05
 
-- [ ] Workers return data only; scene mutation happens after `run_busy` returns, on the caller thread (today two lambdas mutate the shared scene from the worker: `window.py:701, 727`, while `loop.exec_()` still delivers paint events — latent torn-frame race, inferred not reproduced)
-- [ ] Replace module-global `_active` guard (`busy.py:20`) with an instance/parent-scoped one
+- [x] Workers return data only; scene mutation happens after `run_busy` returns, on the caller thread (today two lambdas mutate the shared scene from the worker: `window.py:701, 727`, while `loop.exec_()` still delivers paint events — latent torn-frame race, inferred not reproduced)
+- [x] Replace module-global `_active` guard (`busy.py:20`) with an instance/parent-scoped one
 
-**Files:** `src/gui/busy.py:5–7, 20, 119–122, 142` · call sites `window.py:698–704, 724–729`
+**Build notes (2026-12-05):**
+
+- Candidate 2's threading split had already deleted the two scene-mutating lambdas; what remained of item 1 was *reads* of shared state inside workers — health check and repair called `obj.local_mesh()` on the worker thread. Both now snapshot via `local_mesh()` on the GUI thread before `run_busy`, the same pattern cut/boolean already used with `world_mesh()`. All six call sites audited: every worker receives only plain arrays / paths captured on the calling thread.
+- Guard scope: a Qt dynamic property (`_stlmeddler_busy_active`) set on `parent.window()` — it dies with the widget, every Python wrapper of the same C++ window sees it (no global registry to leak or alias), and child widgets normalize to their top-level. Two different windows may now run overlapping operations; nesting within one window still raises RuntimeError. Parentless calls share a single fallback scope, so headless nested-call refusal keeps working unchanged.
+- The busy check runs *before* constructing `_BusyDialog`: a refused nested call can arrive from a worker thread, which must not build Qt widgets.
+- Tests: `test_busy_dialog.py` gains the scope contract — cross-window overlap allowed (QTimer fires a second window's operation while the outer loop spins), child-widget parent normalizes to the busy window's scope, guard released after an exception. New `tests/test_busy_threading.py` drives the real handlers with the bare-QWidget-as-self pattern and thread-recording spies: snapshot on the GUI thread, `mesh_ops` off-thread over plain `MeshArrays`, repair applied via `set_object_geometry` (version bump proves it went through the model).
+- The inferred torn-frame race is now structurally impossible rather than merely unreproduced: workers receive only values captured on the calling thread. `MeshArrays` snapshots *alias* live buffers — safe because geometry changes replace arrays via `set_geometry()` and never mutate in place (convention now documented on `SceneObject.local_mesh`).
+- Accepted latent surface: cross-window overlap means an index captured before `run_busy` could go stale if a second window mutated the same scene mid-loop; moot while the app is single-window, noted for any future multi-window work.
+
+**Files:** `src/gui/busy.py:19–36, 129–175` · call sites `window.py:387, 437` (health/repair snapshots)
 
 ---
 

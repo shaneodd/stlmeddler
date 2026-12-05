@@ -155,7 +155,12 @@ class SceneObject:
         return (M @ h.T).T[:, :3]
 
     def local_mesh(self) -> MeshArrays:
-        """The mesh as authored — untransformed verts with their own tris."""
+        """The mesh as authored — untransformed verts with their own tris.
+
+        The arrays alias this object's buffers; geometry changes replace them
+        via :meth:`set_geometry` and never mutate in place, so a ``MeshArrays``
+        captured on the GUI thread is a stable snapshot for worker threads.
+        """
         return MeshArrays(self._verts, self._tris)
 
     def world_mesh(self) -> MeshArrays:
@@ -163,6 +168,8 @@ class SceneObject:
 
         Names the convention every boolean/cut/export call site used to
         re-derive by hand (``transformed_vertices(i)`` + ``obj["tris"]``).
+        Fresh vertex array; shares ``tris`` under :meth:`local_mesh`'s
+        snapshot convention.
         """
         return MeshArrays(self.world_verts(), self._tris)
 

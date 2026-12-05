@@ -16,8 +16,33 @@ from PyQt5.QtCore import QEventLoop, QPointF, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import QDialog, QHBoxLayout, QLabel, QWidget
 
-# Only one busy operation may run at a time (module-level guard).
-_active: _BusyDialog | None = None
+# At most one busy operation per top-level window.  The flag lives on the
+# window itself as a Qt dynamic property: it dies with the widget, every
+# wrapper of the same C++ window sees it, and separate windows never collide.
+# Parentless callers (headless tests) share one fallback scope so nested
+# parentless calls are still refused.
+_BUSY_PROP = "_stlmeddler_busy_active"
+_parentless_active = False
+
+
+def _busy_scope(parent: QWidget | None) -> QWidget | None:
+    """The widget the guard is scoped to: *parent*'s top-level window."""
+    return parent.window() if parent is not None else None
+
+
+def _scope_is_busy(scope: QWidget | None) -> bool:
+    if scope is None:
+        return _parentless_active
+    return bool(scope.property(_BUSY_PROP))
+
+
+def _set_scope_busy(scope: QWidget | None, active: bool) -> None:
+    """Record an operation in flight on *scope* (None = parentless fallback)."""
+    global _parentless_active
+    if scope is None:
+        _parentless_active = active
+    else:
+        scope.setProperty(_BUSY_PROP, active)
 
 
 class _SpinnerWidget(QWidget):
@@ -115,10 +140,14 @@ def run_busy(parent: QWidget | None, label: str, fn: Callable[[], Any]) -> Any:
 
     Returns the result of ``fn()`` or re-raises its exception on the calling
     thread so existing error dialogs keep working unchanged.  Only one busy
-    operation may be active at a time; nested calls raise RuntimeError.
+    operation may be active per top-level window; nested calls on the same
+    window raise RuntimeError.  *fn* must not touch Qt objects or scene state:
+    snapshot everything it needs on the calling thread first.
     """
-    global _active
-    if _active is not None:
+    scope = _busy_scope(parent)
+    if _scope_is_busy(scope):
+        # Fail fast, before constructing any Qt object: a refused nested call
+        # may be arriving from a worker thread, which must not build widgets.
         raise RuntimeError("Another operation is already running")
 
     dialog = _BusyDialog(parent, label)
@@ -135,7 +164,7 @@ def run_busy(parent: QWidget | None, label: str, fn: Callable[[], Any]) -> Any:
     worker.failed.connect(lambda exc: finish(error=exc))
 
     _center_on_parent(dialog, parent)
-    _active = dialog
+    _set_scope_busy(scope, True)
     try:
         dialog.show()
         worker.start()
@@ -144,7 +173,7 @@ def run_busy(parent: QWidget | None, label: str, fn: Callable[[], Any]) -> Any:
         dialog.spinner.stop()
         worker.wait(30_000)  # run() already emitted; just reap it
         dialog.close()
-        _active = None
+        _set_scope_busy(scope, False)
 
     if state["error"] is not None:
         raise state["error"]

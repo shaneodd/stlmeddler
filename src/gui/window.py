@@ -384,11 +384,10 @@ class MainWindow(QMainWindow):
         from src.mesh_ops import mesh_health
 
         obj = self.viewer.scene.get_objects()[self.viewer.scene.active_index]
+        work = obj.local_mesh()  # snapshot on the GUI thread for the worker
         try:
             report = run_busy(
-                self,
-                "Checking mesh health\u2026",
-                lambda: mesh_health(obj.local_mesh()),
+                self, "Checking mesh health\u2026", lambda: mesh_health(work)
             )
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Health check failed: {e}")
@@ -435,9 +434,10 @@ class MainWindow(QMainWindow):
         from src.mesh_ops import mesh_health, repair_mesh
 
         obj = self.viewer.scene.get_objects()[index]
+        work = obj.local_mesh()  # snapshot on the GUI thread for the worker
         try:
             def _work():
-                repaired = repair_mesh(obj.local_mesh())
+                repaired = repair_mesh(work)
                 return repaired, mesh_health(repaired)
 
             repaired, after = run_busy(self, "Repairing mesh\u2026", _work)
