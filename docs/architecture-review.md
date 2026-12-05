@@ -10,15 +10,15 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 | # | Candidate | Strength | Status |
 |---|-----------|----------|--------|
 | 1 | Lift the reconstruct workflow out of the Qt slot | Strong | **Done — built 2026-11-29** |
-| 2 | Reshape the MeshViewer facade | Strong | **Design approved — 2026-12-03 (not built)** |
-| 3 | Name the OCP kernel behind step_ops' privates | Strong | **Design settled — 2026-11-30** |
+| 2 | Reshape the MeshViewer facade | Strong | **Done — built 2026-12-03** |
+| 3 | Name the OCP kernel behind step_ops' privates | Strong | **Done — built 2026-11-30** |
 | 4 | Give SceneObject behaviour, not a dict | Strong | **Done — built 2026-12-02** |
-| 5 | Narrow the review dialog to a decision | Worth exploring | Folds into #1 |
-| 6 | Split mesh_ops: three contracts, one name | Worth exploring | Open |
+| 5 | Narrow the review dialog to a decision | Worth exploring | **Done — folded into #1** |
+| 6 | Split mesh_ops: four contracts, one name | Worth exploring | **Design settled — 2026-12-05 (not built)** |
 | 7 | Make run_busy's contract mechanical | Worth exploring | **Done — built 2026-12-05** |
-| 8 | One error dialect instead of five | Worth exploring | Bundle with #1/#3 |
+| 8 | One error dialect instead of five | Worth exploring | Partial — result reasons landed via #1/#3; GUI mapper open |
 
-**Suggested order:** 1 (+5) → 3 → 4 → 2 → 7 → 6, with 8 woven into 1 and 3 as each touched interface is reshaped.
+**Suggested order:** 1 (+5) → 3 → 4 → 2 → 7 all built; remaining: **6 → 8**, with 8's reason-bearing-error rule woven into 6 as its interfaces are reshaped.
 
 ---
 
@@ -169,13 +169,30 @@ Covered by Candidate 1's Review seam. Extra steps tracked there: drop `redetect_
 
 ---
 
-## Candidate 6 — Split mesh_ops: three contracts wearing one name
+## Candidate 6 — Split mesh_ops: four contracts wearing one name ✅ Design settled — 2026-12-05 (not built)
 
-- [ ] Module (a) mesh I/O
-- [ ] Module (b) volume-safe booleans: raw arrays in, owns the watertight precondition check + repair attempt in one place (today answered in three places: `_as_volume` raise `mesh_ops.py:68–90`, window's status-bar probe :457–465, health checklist :368–390); absorbs Candidate 4's adapters
-- [ ] Module (c) repair/health on raw arrays; callers stop pre-building o3d meshes just to call `cut_mesh_at_z` (`scene.py:578–584`)
+**Rescoped at grilling.** #2/#4/#7 already moved cut/boolean callers to raw `MeshArrays` snapshots, so the original "callers pre-build o3d meshes for `cut_mesh_at_z`" motivation is gone. What remains: four contracts in one module (I/O · booleans · health/repair · **primitives** — the unnamed fourth), an interface that returns Open3D meshes on every path (`scene.merged_mesh()` builds an o3d mesh just to hand it to `save_mesh`), and the watertight verdict answered in three places (`_as_volume` raise, load-time status probe, health checklist) plus window's hand-rolled 8-item checklist duplicating `MeshHealth.problems`.
 
-**Files:** `src/mesh_ops.py` (whole) · consumers `scene.py:571–640`, `window.py:347–468`
+**Settled design** (grilling rounds 1–2; terms **Volume gate** and **Repair** added to `GLOSSARY.md`):
+
+- **Four modules, `mesh_ops` dies**: `src/mesh_io.py` (load/save + size budgets; `ensure_normals` becomes module-private), `src/mesh_boolean.py` (`boolean_difference`/`boolean_union`/`cut_mesh_at_z`, owns the Volume gate `_as_volume`), `src/mesh_repair.py` (`is_watertight`, `mesh_health`/`MeshHealth`, `repair_mesh`, capping internals `_boundary_loops`/`_fill_loop`), `src/primitives.py` (`create_primitive`, `primitive_kwargs`). Each answers one question: get meshes in/out · combine volumes · judge and fix health · generate shapes.
+- **Array currency** (the #3 move applied to meshes): every verb takes raw arrays / `MeshArrays` in *and returns them* — `load_mesh → MeshArrays`, booleans/cut/repair return arrays, `save_mesh` accepts arrays. Open3D becomes a private implementation detail of whichever module needs it; `scene.merged_mesh()` returns `MeshArrays` and scene's TYPE_CHECKING `TriangleMesh` import dies with it.
+- **Vocabulary home**: the `MeshLike` protocol moves to `src/mesh_like.py`, beside frozen `MeshArrays` — one named mesh-vocabulary module imported by all four modules and the scene.
+- **Volume gate ownership** (one gate, not hidden repair): exactly one precondition lives in `mesh_boolean._as_volume`, raising with a reason; Repair stays user-initiated (health dialog), never silent inside another operation. The load-time `is_watertight` probe and health checklist become *display* of the same verdict rather than competing answers — window's hand-rolled checklist folds into `MeshHealth.problems`/`.ok`, so checklist logic has one owner.
+- **#8 weave-in (minimal, per #3 precedent)**: reason-bearing `ValueError`s at every reshaped interface; no new exception taxonomy and no GUI dialog mapper — those stay for the dedicated #8 pass.
+- **No back-compat shim**: `src.mesh_ops` is deleted, not re-exported (#2/#3 precedent); all imports move in the same commit series.
+- **Typing**: all four modules join the strict-mypy tier replacing `src.mesh_ops`; `mesh_like` stays strict. No new leniency.
+- **Staging**: three green commits — ① pure move (interfaces unchanged, suite green), ② deepen to array currency + checklist fold, ③ test relocation + tick + build notes.
+
+**Build steps:**
+
+- [ ] ① Pure-move commit: split `mesh_ops` verbatim into `mesh_io` / `mesh_boolean` / `mesh_repair` / `primitives`; update every import (`window.py` ×7, `primitive_dialog`, `scene` TYPE_CHECKING, ten test files); swap the strict-tier entry; README module map + test list follow in ③; suite green with zero behavior edits
+- [ ] ② Array currency: `load_mesh → MeshArrays`; booleans/cut/repair return arrays; `save_mesh` accepts arrays; `ensure_normals` privatized into `mesh_io`; `MeshLike` moves to `mesh_like.py`; `scene.merged_mesh()` returns `MeshArrays`, TYPE_CHECKING o3d import removed
+- [ ] ② Checklist fold: `check_mesh_health` renders from `MeshHealth.problems`/`.ok` (keeping the self-intersection SKIP semantics); `open_file`'s probe stays, reframed as advisory display of the same verdict
+- [ ] ③ Test relocation mirroring modules: `test_mesh_io.py` (load/save/budgets), `test_mesh_boolean.py` (`test_boolean_ops` + `test_mesh_cutting` merged), `test_mesh_repair.py` absorbs health/`is_watertight` cases from `test_mesh_ops_basic`, `test_primitives.py`; workflow/busy/scene tests get import fixes only; README module map, test list and example pytest command updated to the new names
+- [ ] ③ Tick this checklist + build notes
+
+**Files:** `src/mesh_ops.py` (whole) · consumers `window.py:380–512, 714–760`, `primitive_dialog.py:20`, `scene.py:29, 715–733`
 
 **Note.** Deletion test passes — it hides real backend weight (open3d/trimesh/earcut). Keep the depth; fix the coherence.
 
@@ -201,9 +218,10 @@ Covered by Candidate 1's Review seam. Extra steps tracked there: drop `redetect_
 
 ## Candidate 8 — One error dialect instead of five (bundle with #1/#3)
 
+**Already earned via #1/#2/#3 (recorded so this pass doesn't re-litigate them):** reconstruction-session result union `Completed | Cancelled | Failed(reason)`; silent hole-skipping killed — `BuildResult.holes_skipped` carries per-hole reasons into the summary; ambiguous facade codes deleted with the facades (#2) — `cut_mesh_at_z` returns explicit per-half `None`s and booleans raise reason-bearing errors at the Volume gate. #6 will extend the reason-bearing-error rule to the reshaped mesh interfaces without inventing an exception taxonomy.
+
 - [ ] Rule: programmer errors → typed exceptions; domain outcomes (not watertight, hole skipped, nothing left) → result fields **with reasons**
-- [ ] Kill silent partial success (`cad_build.py:284–291` skips failed hole booleans, visible only via counts) and ambiguous codes (`cut_active_at_z` returns `[]` for both "no active object" and "nothing remains"; `boolean_active_with` mixes None-return with raise)
-- [ ] GUI: one exception→dialog mapper at the callback boundary instead of ~15 bespoke try/except blocks (window.py has 42 QMessageBox calls, 13 except blocks)
+- [ ] GUI: one exception→dialog mapper at the callback boundary instead of ~15 bespoke try/except blocks (window.py has 42 QMessageBox calls, 12 except blocks)
 
 ---
 
