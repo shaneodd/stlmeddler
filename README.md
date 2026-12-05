@@ -79,7 +79,7 @@ All tests are headless (no Qt/GL context required) and run on Python 3.12:
 pytest
 
 # Run a specific test file
-pytest tests/test_load_save.py
+pytest tests/test_mesh_io.py
 
 # With coverage report
 pytest --cov=src --cov-report=term-missing
@@ -88,12 +88,10 @@ pytest --cov=src --cov-report=term-missing
 ### Test Structure
 
 - `tests/fixtures/` - Test data files (STL, OBJ meshes)
-- `tests/test_load_save.py` - Tests for mesh loading and saving
-- `tests/test_save.py` - Tests for STL/OBJ/3MF export
+- `tests/test_mesh_io.py` - Tests for mesh loading (size budgets, failure paths) and STL/OBJ/3MF export
 - `tests/test_primitives.py` - Tests for primitive shape generation
-- `tests/test_boolean_ops.py` - Tests for boolean operations
-- `tests/test_mesh_cutting.py` - Tests for mesh cutting functionality
-- `tests/test_mesh_ops_basic.py` - Tests for core mesh_ops helpers
+- `tests/test_mesh_boolean.py` - Tests for boolean operations and planar cutting
+- `tests/test_mesh_repair.py` - Tests for health checks (mesh_health/is_watertight) and watertight repair
 - `tests/test_picking.py` - Pure-maths tests for camera modelview, ray casting and triangle intersection
 - `tests/test_scene.py` - Headless tests for the multi-object SceneModel (object management, transform isolation, face-to-plate alignment, cut integration, export consistency)
 - `tests/test_step_export.py` - Headless tests for mesh -> STEP export (solid construction, open-shell handling, decimation, STEP re-import; skips without cadquery-ocp)
@@ -112,7 +110,10 @@ stlmeddler/
 ├─ src/                      # Source code
 │   ├─ __init__.py           # Package init
 │   ├─ main.py               # Entry point / GUI launch
-│   ├─ mesh_ops.py           # Mesh operations (load, save, boolean ops, primitives, cut)
+│   ├─ mesh_io.py            # Mesh file I/O (load/save within size budgets)
+│   ├─ mesh_boolean.py       # Volume booleans and planar cut (trimesh/manifold3d)
+│   ├─ mesh_repair.py        # Health checks and watertight repair (mesh_health, repair_mesh)
+│   ├─ primitives.py         # Parametric primitive shapes (cube/sphere/cylinder/cone)
 │   ├─ step_ops.py           # STEP (B-rep) export via cadquery-ocp (lazy-loaded)
 │   ├─ reconstruct.py        # Scan reverse-engineering: detect planes/holes, snap to nominals
 │   ├─ cad_build.py          # Detected features -> clean parametric-ish solid -> STEP
@@ -140,7 +141,16 @@ transform into a single saved mesh.
 The code is organised in thin, testable layers:
 
 ```
-mesh_ops.py        Pure mesh operations (load/save, primitives, booleans, cut).
+mesh_io.py         Mesh file I/O: load STL/OBJ within size budgets, save
+                   STL/OBJ/3MF. Open3D/trimesh stay private; the interface is
+                   paths in, (vertices, triangles) arrays out.
+mesh_boolean.py    Volume booleans (difference/union) and planar cut through one
+                   watertightness gate onto the trimesh/manifold3d engine.
+mesh_repair.py     Health checks (mesh_health/is_watertight) and repair to a
+                   watertight volume: weld, drop degenerate/duplicate faces,
+                   cap holes, normalise winding.
+primitives.py      Parametric solids (cube/sphere/cylinder/cone) from plain
+                   dimensions, returned as arrays.
                    No Qt/GL dependency - the foundation everything builds on.
 step_ops.py        STEP (B-rep) export: sews triangles into shells, closed shells
                    into solids (mm units), re-reads the file to verify. Wraps

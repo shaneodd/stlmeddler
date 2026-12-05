@@ -14,7 +14,7 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 | 3 | Name the OCP kernel behind step_ops' privates | Strong | **Done — built 2026-11-30** |
 | 4 | Give SceneObject behaviour, not a dict | Strong | **Done — built 2026-12-02** |
 | 5 | Narrow the review dialog to a decision | Worth exploring | **Done — folded into #1** |
-| 6 | Split mesh_ops: four contracts, one name | Worth exploring | **Design settled — 2026-12-05 (not built)** |
+| 6 | Split mesh_ops: four contracts, one name | Worth exploring | **Done — built 2026-12-05** |
 | 7 | Make run_busy's contract mechanical | Worth exploring | **Done — built 2026-12-05** |
 | 8 | One error dialect instead of five | Worth exploring | Partial — result reasons landed via #1/#3; GUI mapper open |
 
@@ -169,7 +169,7 @@ Covered by Candidate 1's Review seam. Extra steps tracked there: drop `redetect_
 
 ---
 
-## Candidate 6 — Split mesh_ops: four contracts wearing one name ✅ Design settled — 2026-12-05 (not built)
+## Candidate 6 — Split mesh_ops: four contracts wearing one name ✅ Done — built 2026-12-05
 
 **Rescoped at grilling.** #2/#4/#7 already moved cut/boolean callers to raw `MeshArrays` snapshots, so the original "callers pre-build o3d meshes for `cut_mesh_at_z`" motivation is gone. What remains: four contracts in one module (I/O · booleans · health/repair · **primitives** — the unnamed fourth), an interface that returns Open3D meshes on every path (`scene.merged_mesh()` builds an o3d mesh just to hand it to `save_mesh`), and the watertight verdict answered in three places (`_as_volume` raise, load-time status probe, health checklist) plus window's hand-rolled 8-item checklist duplicating `MeshHealth.problems`.
 
@@ -186,11 +186,16 @@ Covered by Candidate 1's Review seam. Extra steps tracked there: drop `redetect_
 
 **Build steps:**
 
-- [ ] ① Pure-move commit: split `mesh_ops` verbatim into `mesh_io` / `mesh_boolean` / `mesh_repair` / `primitives`; update every import (`window.py` ×7, `primitive_dialog`, `scene` TYPE_CHECKING, ten test files); swap the strict-tier entry; README module map + test list follow in ③; suite green with zero behavior edits
-- [ ] ② Array currency: `load_mesh → MeshArrays`; booleans/cut/repair return arrays; `save_mesh` accepts arrays; `ensure_normals` privatized into `mesh_io`; `MeshLike` moves to `mesh_like.py`; `scene.merged_mesh()` returns `MeshArrays`, TYPE_CHECKING o3d import removed
-- [ ] ② Checklist fold: `check_mesh_health` renders from `MeshHealth.problems`/`.ok` (keeping the self-intersection SKIP semantics); `open_file`'s probe stays, reframed as advisory display of the same verdict
-- [ ] ③ Test relocation mirroring modules: `test_mesh_io.py` (load/save/budgets), `test_mesh_boolean.py` (`test_boolean_ops` + `test_mesh_cutting` merged), `test_mesh_repair.py` absorbs health/`is_watertight` cases from `test_mesh_ops_basic`, `test_primitives.py`; workflow/busy/scene tests get import fixes only; README module map, test list and example pytest command updated to the new names
-- [ ] ③ Tick this checklist + build notes
+- [x] ① Pure-move commit: split `mesh_ops` verbatim into `mesh_io` / `mesh_boolean` / `mesh_repair` / `primitives`; update every import (`window.py` ×7, `primitive_dialog`, `scene` TYPE_CHECKING, ten test files); swap the strict-tier entry; README module map + test list follow in ③; suite green with zero behavior edits
+- [x] ② Array currency: `load_mesh → MeshArrays`; booleans/cut/repair return arrays; `save_mesh` accepts arrays; `ensure_normals` privatized into `mesh_io`; `MeshLike` moves to `mesh_like.py`; `scene.merged_mesh()` returns `MeshArrays`, TYPE_CHECKING o3d import removed
+- [x] ② Checklist fold: `check_mesh_health` renders from `MeshHealth.problems`/`.ok` (keeping the self-intersection SKIP semantics); `open_file`'s probe stays, reframed as advisory display of the same verdict
+- [x] ③ Test relocation mirroring modules: `test_mesh_io.py` (load/save/budgets), `test_mesh_boolean.py` (`test_boolean_ops` + `test_mesh_cutting` merged), `test_mesh_repair.py` absorbs health/`is_watertight` cases from `test_mesh_ops_basic`, `test_primitives.py`; workflow/busy/scene tests get import fixes only; README module map, test list and example pytest command updated to the new names
+- [x] ③ Tick this checklist + build notes
+
+**Built 2026-12-05** (stages: ① `8749d3b`, ② `f5750bd`, ③ test relocations + README/GLOSSARY/doc tick). Deviations from the settled design, both discovered while building:
+
+- **`ensure_normals` was deleted, not privatized.** Array currency removed its reason to exist: arrays carry no normals, the viewer computes flat normals in `render_arrays`, and `save_mesh` derives writer normals internally. "Missing normals" stopped being a caller-visible state, so its two helper tests and the save-missing-normals test went with it (the invariant is now structural).
+- **`MeshLike` was already in `mesh_like.py`** at stage ① — Candidate 3's vocabulary work had moved it there; stage ② only consumed it. The four modules import it from its named home as designed.
 
 **Files:** `src/mesh_ops.py` (whole) · consumers `window.py:380–512, 714–760`, `primitive_dialog.py:20`, `scene.py:29, 715–733`
 
