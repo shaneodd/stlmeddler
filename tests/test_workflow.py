@@ -12,10 +12,10 @@ def test_primitive_creation_workflow():
     cylinder = create_primitive("cylinder", radius=0.5, height=2.0)
     cone = create_primitive("cone", radius=1.0, height=2.0)
 
-    assert cube.has_vertices()
-    assert sphere.has_vertices()
-    assert cylinder.has_vertices()
-    assert cone.has_vertices()
+    assert len(cube.vertices) > 0
+    assert len(sphere.vertices) > 0
+    assert len(cylinder.vertices) > 0
+    assert len(cone.vertices) > 0
 
 
 def test_boolean_workflow():
@@ -29,11 +29,11 @@ def test_boolean_workflow():
 
     # Test difference
     result_diff = boolean_difference(cube1, cube2)
-    assert result_diff.has_vertices()
+    assert len(result_diff.vertices) > 0
 
     # Test union
     result_union = boolean_union(cube1, cube2)
-    assert result_union.has_vertices()
+    assert len(result_union.vertices) > 0
 
 
 def test_file_operations_workflow():
@@ -54,7 +54,7 @@ def test_file_operations_workflow():
 
         # Load it back
         loaded = load_mesh(temp_path)
-        assert loaded.has_vertices()
+        assert len(loaded.vertices) > 0
     finally:
         import os
         if os.path.exists(temp_path):

@@ -49,20 +49,3 @@ def test_save_mesh_3mf():
     assert output_path.exists()
 
     output_path.unlink()
-
-
-def test_save_mesh_missing_normals():
-    """Test that saving auto-computes missing normals."""
-    from src.mesh_io import save_mesh
-    from src.primitives import create_primitive
-
-    cube = create_primitive("cube", size=1.0)
-    cube.vertex_normals.clear()
-
-    output_path = Path("/tmp/test_cube_no_normals.stl")
-
-    save_mesh(cube, str(output_path))
-
-    assert output_path.exists()
-
-    output_path.unlink()

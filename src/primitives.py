@@ -1,19 +1,17 @@
 """Primitive shape generation: parametric solids from plain dimensions.
 
-Open3D builds the meshes; callers receive TriangleMeshes without importing it.
-The parameter mapping (:func:`primitive_kwargs`) is pure and validated here so
-the Qt primitive dialog stays thin glue.
+Open3D builds the meshes; callers receive ``(vertices, triangles)`` arrays
+without importing it. The parameter mapping (:func:`primitive_kwargs`) is pure
+and validated here so the Qt primitive dialog stays thin glue.
 """
 
 from __future__ import annotations
 
 from types import ModuleType
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:  # imported for static analysis only, never at runtime here
-    import open3d as o3d
+import numpy as np
 
-    type TriangleMesh = "o3d.geometry.TriangleMesh"
+from src.mesh_like import MeshArrays
 
 # Heavy third-party imports are loaded lazily via the _load_* helpers below so
 # importing this module stays cheap and optional dependencies stay optional.
@@ -27,7 +25,7 @@ def _load_open3d() -> ModuleType:
         raise RuntimeError("Open3D is required for mesh operations") from e
 
 
-def create_primitive(shape: str, **kwargs: float) -> TriangleMesh:
+def create_primitive(shape: str, **kwargs: float) -> MeshArrays:
     """Generate a primitive shape mesh using Open3D.
 
     Args:
@@ -35,7 +33,7 @@ def create_primitive(shape: str, **kwargs: float) -> TriangleMesh:
         **kwargs: Shape parameters (size, radius, height).
 
     Returns:
-        TriangleMesh with the requested primitive geometry.
+        ``(vertices, triangles)`` arrays of the requested primitive geometry.
 
     Raises:
         ValueError: If an unsupported shape is specified.
@@ -61,7 +59,9 @@ def create_primitive(shape: str, **kwargs: float) -> TriangleMesh:
         mesh = o3d.geometry.TriangleMesh.create_cone(radius=radius, height=height)
     else:
         raise ValueError(f"Unsupported primitive shape: {shape}")
-    return mesh
+    return MeshArrays(
+        np.asarray(mesh.vertices).copy(), np.asarray(mesh.triangles).copy()
+    )
 
 
 def primitive_kwargs(

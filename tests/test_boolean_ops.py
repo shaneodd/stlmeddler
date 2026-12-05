@@ -12,8 +12,8 @@ def test_boolean_difference():
 
     result = boolean_difference(cube1, cube2)
 
-    assert result.has_vertices()
-    assert result.has_triangles()
+    assert len(result.vertices) > 0
+    assert len(result.triangles) > 0
 
 
 def test_boolean_union():
@@ -26,8 +26,8 @@ def test_boolean_union():
 
     result = boolean_union(cube1, cube2)
 
-    assert result.has_vertices()
-    assert result.has_triangles()
+    assert len(result.vertices) > 0
+    assert len(result.triangles) > 0
 
 
 def test_boolean_difference_sphere_from_cube():
@@ -42,7 +42,7 @@ def test_boolean_difference_sphere_from_cube():
 
     result = boolean_difference(cube, sphere)
 
-    assert result.has_vertices()
+    assert len(result.vertices) > 0
     assert len(result.vertices) > 0
     # The result should have fewer triangles than the original cube (cube has 12, sphere has ~760)
     # After subtraction we expect a mesh with a spherical cavity
@@ -61,5 +61,5 @@ def test_boolean_union_separate_cubes():
 
     result = boolean_union(cube1, cube2)
 
-    assert result.has_vertices()
+    assert len(result.vertices) > 0
     assert len(result.vertices) > 0

@@ -10,16 +10,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import ModuleType
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 
-from src.mesh_like import MeshLike
-
-if TYPE_CHECKING:  # imported for static analysis only, never at runtime here
-    import open3d as o3d
-
-    type TriangleMesh = "o3d.geometry.TriangleMesh"
+from src.mesh_like import MeshArrays, MeshLike
 
 # Heavy third-party imports are loaded lazily via the _load_* helpers below so
 # importing this module stays cheap and optional dependencies stay optional.
@@ -339,7 +334,7 @@ def _fill_loop(verts: np.ndarray, loop: list[int]) -> np.ndarray:
     return np.asarray(loop, dtype=np.int64)[triangles.reshape(-1, 3)]
 
 
-def repair_mesh(mesh: MeshLike) -> TriangleMesh:
+def repair_mesh(mesh: MeshLike) -> MeshArrays:
     """Repair a mesh so it becomes a watertight printable volume.
 
     Welds duplicate vertices, drops degenerate (zero-area) and duplicated faces,
@@ -348,11 +343,10 @@ def repair_mesh(mesh: MeshLike) -> TriangleMesh:
     moved - repair only removes unusable faces and adds cap faces - so a valid
     mesh passes through geometrically unchanged.
 
-    Returns a new Open3D TriangleMesh; the input is not modified. Self-
+    Returns ``(vertices, triangles)`` arrays; the input is not modified. Self-
     intersections between pre-existing triangles cannot be fixed without moving
     geometry, so they are left for manual editing (see :func:`mesh_health`).
     """
-    o3d = _load_open3d()
     trimesh_mod = _load_trimesh()
 
     verts = np.asarray(mesh.vertices, dtype=np.float64).reshape(-1, 3)
@@ -392,7 +386,4 @@ def repair_mesh(mesh: MeshLike) -> TriangleMesh:
             if signed_volume < 0.0:
                 faces = faces[:, ::-1]
 
-    out = o3d.geometry.TriangleMesh()
-    out.vertices = o3d.utility.Vector3dVector(verts)
-    out.triangles = o3d.utility.Vector3iVector(faces.astype(np.uint32))
-    return out
+    return MeshArrays(verts, faces.astype(np.int64))

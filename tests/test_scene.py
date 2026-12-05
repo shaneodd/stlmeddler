@@ -159,18 +159,17 @@ def test_rotate_only_affects_active_object():
 
 
 def test_align_active_to_plate_sets_min_z_zero():
-    import open3d as o3d
-
     from src.gui.scene import SceneModel
+    from src.mesh_like import MeshArrays
 
     s = SceneModel()
-    obj = _cube(size=2.0)
+    cube = _cube(size=2.0)
     # Lift the mesh so it floats above the plate.
-    v = np.asarray(obj.vertices).copy()
+    v = np.asarray(cube.vertices).copy()
     v[:, 2] += 10.0
-    obj.vertices = o3d.utility.Vector3dVector(v)
+    lifted = MeshArrays(v, np.asarray(cube.triangles))
 
-    s.add_object(obj, auto_align=False)
+    s.add_object(lifted, auto_align=False)
     assert s.transformed_vertices(0)[:, 2].min() == pytest.approx(10.0)
 
     s.align_active_to_plate()

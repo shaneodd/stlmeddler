@@ -392,24 +392,12 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Health check failed: {e}")
             return
-        checks = [
-            ("Watertight", report.watertight),
-            ("Edge-manifold", report.edge_manifold),
-            ("Vertex-manifold", report.vertex_manifold),
-            ("No self-intersections", not report.self_intersecting),
-            ("Consistent winding", report.winding_consistent),
-            ("No degenerate faces", report.degenerate_faces == 0),
-            ("No duplicate faces", report.duplicate_faces == 0),
-            ("Positive volume", report.volume > 0.0),
-        ]
-        lines = []
-        for label, ok in checks:
-            if label == "No self-intersections" and not report.self_intersection_checked:
-                lines.append(f"SKIP   {label} (mesh too large)")
-            else:
-                lines.append(f"{'OK    ' if ok else 'PROBLEM'} {label}")
-        body = "\n".join(lines)
-        body += f"\n\nSigned volume: {report.volume:.3f}   Pieces: {report.components}"
+        # The report is the whole verdict: problems render the detail, ok decides
+        # the dialog. Self-intersection SKIP stays visible - an unchecked mesh
+        # must not read as a checked-and-healthy one.
+        body = f"Signed volume: {report.volume:.3f}   Pieces: {report.components}"
+        if not report.self_intersection_checked:
+            body += "\n(Self-intersection check skipped: mesh too large.)"
         if report.ok:
             QMessageBox.information(
                 self, f"Mesh Health - {obj.name}",

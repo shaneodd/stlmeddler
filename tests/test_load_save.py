@@ -15,9 +15,9 @@ def test_load_mesh_valid_stl():
 
     mesh = load_mesh(str(stl_path))
 
-    assert mesh.has_vertices()
     assert len(mesh.vertices) > 0
-    assert mesh.has_triangles()
+    assert len(mesh.vertices) > 0
+    assert len(mesh.triangles) > 0
 
 
 def test_load_mesh_invalid_file():
@@ -36,9 +36,9 @@ def test_load_mesh_valid_obj():
 
     mesh = load_mesh(str(obj_path))
 
-    assert mesh.has_vertices()
     assert len(mesh.vertices) > 0
-    assert mesh.has_triangles()
+    assert len(mesh.vertices) > 0
+    assert len(mesh.triangles) > 0
 
 
 def test_load_mesh_broken_still_loads():

@@ -1,54 +1,6 @@
-"""Test ensure_normals function."""
+"""Mesh health and load-path tests (mesh_repair, mesh_io)."""
 
 import numpy as np
-
-
-def test_ensure_normals_adds_normals():
-    """Test that normals are added when missing."""
-    import open3d as o3d
-
-    from src.mesh_boolean import ensure_normals
-
-    verts = np.array([
-        [0, 0, 0], [1, 0, 0], [1, 1, 0]
-    ], dtype=np.float64)
-
-    tris = np.array([[0, 1, 2]], dtype=np.int32)
-
-    mesh = o3d.geometry.TriangleMesh()
-    mesh.vertices = o3d.utility.Vector3dVector(verts)
-    mesh.triangles = o3d.utility.Vector3iVector(tris)
-
-    assert not mesh.has_vertex_normals()
-
-    result = ensure_normals(mesh)
-
-    assert result.has_vertex_normals()
-
-
-def test_ensure_normals_preserves_existing():
-    """Test that existing normals are preserved."""
-    import open3d as o3d
-
-    from src.mesh_boolean import ensure_normals
-
-    verts = np.array([
-        [0, 0, 0], [1, 0, 0], [1, 1, 0]
-    ], dtype=np.float64)
-
-    tris = np.array([[0, 1, 2]], dtype=np.int32)
-
-    mesh = o3d.geometry.TriangleMesh()
-    mesh.vertices = o3d.utility.Vector3dVector(verts)
-    mesh.triangles = o3d.utility.Vector3iVector(tris)
-    mesh.compute_vertex_normals()
-
-    original_normals = np.array(mesh.vertex_normals).copy()
-
-    result = ensure_normals(mesh)
-
-    assert result.has_vertex_normals()
-    assert np.allclose(result.vertex_normals, original_normals)
 
 
 # ---------------------------------------------------------------------- #

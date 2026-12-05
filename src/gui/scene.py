@@ -24,11 +24,7 @@ from src.mesh_like import MeshArrays
 from .picking import ray_aabb, ray_triangles_nearest
 
 if TYPE_CHECKING:  # imported for static analysis only, never at runtime here
-    import open3d as o3d
-
     from src.mesh_like import MeshLike
-
-    type TriangleMesh = "o3d.geometry.TriangleMesh"
 
 
 class SceneChangeKind(Enum):
@@ -712,9 +708,8 @@ class SceneModel:
     def transformed_vertices(self, index: int) -> np.ndarray:
         return self.objects[index].world_verts()
 
-    def merged_mesh(self) -> TriangleMesh:
-        """Combine all objects into a single Open3D mesh with transforms baked in."""
-        import open3d as o3d
+    def merged_mesh(self) -> MeshArrays:
+        """Combine all objects into one ``(vertices, triangles)`` pair with transforms baked in."""
         all_verts, all_tris = [], []
         offset = 0
         for i in range(len(self.objects)):
@@ -725,12 +720,9 @@ class SceneModel:
             all_verts.append(verts)
             all_tris.append(obj.tris + offset)
             offset += len(verts)
-        mesh = o3d.geometry.TriangleMesh()
-        if all_verts:
-            mesh.vertices = o3d.utility.Vector3dVector(np.vstack(all_verts))
-            mesh.triangles = o3d.utility.Vector3iVector(np.vstack(all_tris))
-            mesh.compute_vertex_normals()
-        return mesh
+        if not all_verts:
+            return MeshArrays(np.empty((0, 3)), np.empty((0, 3), dtype=np.int64))
+        return MeshArrays(np.vstack(all_verts), np.vstack(all_tris))
 
     # ------------------------------------------------------------------ #
     # Selection / picking

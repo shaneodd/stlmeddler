@@ -2,35 +2,23 @@
 
 Every verb passes its operands through one Volume gate (:func:`_as_volume`) —
 the single place that decides whether a mesh may enter the boolean engine,
-rejecting with a reason instead of silently repairing. The trimesh/manifold3d
-engine is private to this module.
+rejecting with a reason instead of silently repairing. Results come back as
+plain ``(vertices, triangles)`` arrays; the trimesh/manifold3d engine is
+private to this module.
 """
 
 from __future__ import annotations
 
 import contextlib
 from types import ModuleType
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 
-from src.mesh_like import MeshLike
-
-if TYPE_CHECKING:  # imported for static analysis only, never at runtime here
-    import open3d as o3d
-
-    type TriangleMesh = "o3d.geometry.TriangleMesh"
+from src.mesh_like import MeshArrays, MeshLike
 
 # Heavy third-party imports are loaded lazily via the _load_* helpers below so
 # importing this module stays cheap and optional dependencies stay optional.
-
-
-def _load_open3d() -> ModuleType:
-    try:
-        import open3d as o3d
-        return o3d
-    except ImportError as e:
-        raise RuntimeError("Open3D is required for mesh operations") from e
 
 
 def _load_trimesh() -> ModuleType:
@@ -60,61 +48,46 @@ def _as_volume(
     return tri
 
 
-# Helper to ensure vertex normals are present
-def ensure_normals(mesh: TriangleMesh) -> TriangleMesh:
-    """Compute vertex normals if they are missing.
-    Open3D STL export requires normals; this function makes sure they exist.
-    Returns the same mesh (modified in-place).
-    """
-    if not mesh.has_vertex_normals():
-        mesh.compute_vertex_normals()
-    return mesh
-
-
-def boolean_difference(mesh_a: MeshLike, mesh_b: MeshLike) -> TriangleMesh:
+def boolean_difference(mesh_a: MeshLike, mesh_b: MeshLike) -> MeshArrays:
     """Compute Boolean difference (mesh_a minus mesh_b) using trimesh.
-    Returns a new Open3D TriangleMesh.
+    Returns ``(vertices, triangles)`` arrays of the resulting solid.
     """
     trimesh = _load_trimesh()
     tri_a = _as_volume(trimesh, np.asarray(mesh_a.vertices), np.asarray(mesh_a.triangles))
     tri_b = _as_volume(trimesh, np.asarray(mesh_b.vertices), np.asarray(mesh_b.triangles))
     result = tri_a.difference(tri_b)
-    o3d = _load_open3d()
-    new_mesh = o3d.geometry.TriangleMesh()
-    new_mesh.vertices = o3d.utility.Vector3dVector(result.vertices)
-    new_mesh.triangles = o3d.utility.Vector3iVector(result.faces)
-    return new_mesh
+    return MeshArrays(
+        np.asarray(result.vertices).copy(), np.asarray(result.faces).copy()
+    )
 
 
-def boolean_union(mesh_a: MeshLike, mesh_b: MeshLike) -> TriangleMesh:
+def boolean_union(mesh_a: MeshLike, mesh_b: MeshLike) -> MeshArrays:
     """Compute Boolean union of two meshes using trimesh.
-    Returns a new Open3D TriangleMesh.
+    Returns ``(vertices, triangles)`` arrays of the resulting solid.
     """
     trimesh = _load_trimesh()
     tri_a = _as_volume(trimesh, np.asarray(mesh_a.vertices), np.asarray(mesh_a.triangles))
     tri_b = _as_volume(trimesh, np.asarray(mesh_b.vertices), np.asarray(mesh_b.triangles))
     result = tri_a.union(tri_b)
-    o3d = _load_open3d()
-    new_mesh = o3d.geometry.TriangleMesh()
-    new_mesh.vertices = o3d.utility.Vector3dVector(result.vertices)
-    new_mesh.triangles = o3d.utility.Vector3iVector(result.faces)
-    return new_mesh
+    return MeshArrays(
+        np.asarray(result.vertices).copy(), np.asarray(result.faces).copy()
+    )
 
 
 def cut_mesh_at_z(
     mesh: MeshLike, z_height: float
-) -> tuple[MeshLike | None, MeshLike | None]:
+) -> tuple[MeshArrays | None, MeshArrays | None]:
     """Cut a mesh horizontally at the given Z height.
 
-    Watertight volumes are cut by boolean-intersecting them with oversized
-    boxes (manifold3d engine, the same path as the Boolean menu). Those caps
-    are exact and, unlike trimesh's slicer, free of zero-area sliver faces
-    when the cross-section has collinear cut vertices (washers, tubes and
-    prisms whose walls are diagonally triangulated, toroids, ...). Meshes
-    that are not watertight volumes fall back to trimesh
+    Returns ``(bottom, top)`` as ``(vertices, triangles)`` arrays, either half
+    ``None`` when empty. Watertight volumes are cut by boolean-intersecting
+    them with oversized boxes (manifold3d engine, the same path as the Boolean
+    menu). Those caps are exact and, unlike trimesh's slicer, free of zero-area
+    sliver faces when the cross-section has collinear cut vertices (washers,
+    tubes and prisms whose walls are diagonally triangulated, toroids, ...).
+    Meshes that are not watertight volumes fall back to trimesh
     ``slice_mesh_plane``, which keeps working on open surfaces.
     """
-    import open3d as o3d
     import trimesh
     from trimesh import intersections
 
@@ -129,26 +102,19 @@ def cut_mesh_at_z(
     all_above = np.all(z_coords >= z_height)
 
     if all_below:
-        return (mesh, None)
+        return (MeshArrays(np.asarray(mesh.vertices).copy(), np.asarray(mesh.triangles).copy()), None)
     if all_above:
-        return (None, mesh)
+        return (None, MeshArrays(np.asarray(mesh.vertices).copy(), np.asarray(mesh.triangles).copy()))
 
-    def to_open3d(verts: np.ndarray, faces: np.ndarray) -> TriangleMesh | None:
-        if verts is None or len(verts) == 0:
-            return None
-        mesh = o3d.geometry.TriangleMesh()
-        mesh.vertices = o3d.utility.Vector3dVector(verts)
-        mesh.triangles = o3d.utility.Vector3iVector(faces)
-        ensure_normals(mesh)
-        return mesh
-
-    def from_trimesh(tri_geom: Any | None) -> TriangleMesh | None:
-        """Convert a boolean/slice half to Open3D with consistent outward winding."""
+    def from_trimesh(tri_geom: Any | None) -> MeshArrays | None:
+        """Convert a boolean/slice half to arrays with consistent outward winding."""
         if tri_geom is None or len(np.asarray(tri_geom.faces)) == 0:
             return None
         with contextlib.suppress(Exception):  # best-effort winding repair
             trimesh.repair.fix_normals(tri_geom)
-        return to_open3d(np.asarray(tri_geom.vertices).copy(), np.asarray(tri_geom.faces).copy())
+        return MeshArrays(
+            np.asarray(tri_geom.vertices).copy(), np.asarray(tri_geom.faces).copy()
+        )
 
     # Primary path: robust boolean against half-space boxes.
     try:

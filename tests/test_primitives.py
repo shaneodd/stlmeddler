@@ -9,7 +9,7 @@ def test_create_cube():
 
     mesh = create_primitive("cube", size=2.0)
 
-    assert mesh.has_vertices()
+    assert len(mesh.vertices) > 0
     assert len(mesh.vertices) == 8
     assert len(mesh.triangles) == 12
 
@@ -20,7 +20,7 @@ def test_create_sphere():
 
     mesh = create_primitive("sphere", radius=1.0)
 
-    assert mesh.has_vertices()
+    assert len(mesh.vertices) > 0
     assert len(mesh.triangles) > 0
 
 
@@ -30,7 +30,7 @@ def test_create_cylinder():
 
     mesh = create_primitive("cylinder", radius=0.5, height=2.0)
 
-    assert mesh.has_vertices()
+    assert len(mesh.vertices) > 0
     assert len(mesh.triangles) > 0
 
 
@@ -40,7 +40,7 @@ def test_create_cone():
 
     mesh = create_primitive("cone", radius=1.0, height=2.0)
 
-    assert mesh.has_vertices()
+    assert len(mesh.vertices) > 0
     assert len(mesh.triangles) > 0
 
 
@@ -87,5 +87,5 @@ def test_primitive_kwargs_feeds_create_primitive():
 
     kwargs = primitive_kwargs("cylinder", radius=0.5, height=3.0)
     mesh = create_primitive("cylinder", **kwargs)
-    assert mesh.has_vertices()
+    assert len(mesh.vertices) > 0
     assert len(mesh.triangles) > 0
