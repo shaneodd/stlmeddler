@@ -192,7 +192,7 @@ Covered by Candidate 1's Review seam. Extra steps tracked there: drop `redetect_
 - [x] ③ Test relocation mirroring modules: `test_mesh_io.py` (load/save/budgets), `test_mesh_boolean.py` (`test_boolean_ops` + `test_mesh_cutting` merged), `test_mesh_repair.py` absorbs health/`is_watertight` cases from `test_mesh_ops_basic`, `test_primitives.py`; workflow/busy/scene tests get import fixes only; README module map, test list and example pytest command updated to the new names
 - [x] ③ Tick this checklist + build notes
 
-**Built 2026-12-05** (stages: ① `8749d3b`, ② `f5750bd`, ③ test relocations + README/GLOSSARY/doc tick). Deviations from the settled design, both discovered while building:
+**Built 2026-12-05** (stages: ① `1611b3f`, ② `f5750bd`, ③ `11198dc` + `4c57a82`). Deviations from the settled design, both discovered while building:
 
 - **`ensure_normals` was deleted, not privatized.** Array currency removed its reason to exist: arrays carry no normals, the viewer computes flat normals in `render_arrays`, and `save_mesh` derives writer normals internally. "Missing normals" stopped being a caller-visible state, so its two helper tests and the save-missing-normals test went with it (the invariant is now structural).
 - **`MeshLike` was already in `mesh_like.py`** at stage ① — Candidate 3's vocabulary work had moved it there; stage ② only consumed it. The four modules import it from its named home as designed.
