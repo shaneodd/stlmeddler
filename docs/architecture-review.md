@@ -16,7 +16,7 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 | 5 | Narrow the review dialog to a decision | Worth exploring | **Done — folded into #1** |
 | 6 | Split mesh_ops: four contracts, one name | Worth exploring | **Done — built 2026-12-05** |
 | 7 | Make run_busy's contract mechanical | Worth exploring | **Done — built 2026-12-05** |
-| 8 | One error dialect instead of five | Worth exploring | Partial — result reasons landed via #1/#3; GUI mapper open |
+| 8 | One error dialect instead of five | Worth exploring | **Design settled — 2026-12-05 (not built)** |
 
 **Suggested order:** 1 (+5) → 3 → 4 → 2 → 7 all built; remaining: **6 → 8**, with 8's reason-bearing-error rule woven into 6 as its interfaces are reshaped.
 
@@ -221,12 +221,25 @@ Covered by Candidate 1's Review seam. Extra steps tracked there: drop `redetect_
 
 ---
 
-## Candidate 8 — One error dialect instead of five (bundle with #1/#3)
+## Candidate 8 — One error dialect instead of five ✅ Design settled — 2026-12-05 (not built)
 
-**Already earned via #1/#2/#3 (recorded so this pass doesn't re-litigate them):** reconstruction-session result union `Completed | Cancelled | Failed(reason)`; silent hole-skipping killed — `BuildResult.holes_skipped` carries per-hole reasons into the summary; ambiguous facade codes deleted with the facades (#2) — `cut_mesh_at_z` returns explicit per-half `None`s and booleans raise reason-bearing errors at the Volume gate. #6 will extend the reason-bearing-error rule to the reshaped mesh interfaces without inventing an exception taxonomy.
+**Already earned via #1/#2/#3 (recorded so this pass doesn't re-litigate them):** reconstruction-session result union `Completed | Cancelled | Failed(reason)`; silent hole-skipping killed — `BuildResult.holes_skipped` carries per-hole reasons into the summary; ambiguous facade codes deleted with the facades (#2) — `cut_mesh_at_z` returns explicit per-half `None`s and booleans raise reason-bearing errors at the Volume gate. #6 extended the reason-bearing-error rule to the reshaped mesh interfaces without inventing an exception taxonomy. The domain-outcome half of the old rule checkbox is therefore done; what remains is the GUI boundary, settled below by grilling (round 1, all accepted).
 
-- [ ] Rule: programmer errors → typed exceptions; domain outcomes (not watertight, hole skipped, nothing left) → result fields **with reasons**
-- [ ] GUI: one exception→dialog mapper at the callback boundary instead of ~15 bespoke try/except blocks (window.py has 42 QMessageBox calls, 12 except blocks)
+**Settled design:**
+
+- **One module owns the dialect**: new `src/gui/errors.py` — a pure classifier (`exception → severity + body`, unit-testable with no Qt), thin show glue, and a slot decorator `@report_errors("Failed to open file")`. The decorator wraps the whole slot: on exception it classifies, shows the standard dialog against `self` (the decorated method's first arg is always the parent widget), and swallows — slots never propagate into Qt. The 12 hand-rolled `except Exception as e: critical(...)` blocks in `window.py` disappear rather than get renamed; `_boolean_op`'s dynamic title resolves by decorating its two callers (`boolean_difference`, `boolean_union`) with static contexts.
+- **Severity is typed, not uniform**: `ValueError` (Volume gate rejections and other domain refusals) and `OSError` (file I/O) → **warning** showing the reason — recoverable problems read as advice. Everything else → **critical** titled "Unexpected error", still showing `str(e)` so users have something to report, plus stdlib `logging.exception` so the traceback reaches stderr with zero config (`run_busy` re-raises worker exceptions on the GUI thread, so this one boundary catches everything; its nested-busy `RuntimeError` lands in the critical class — correct, since the modal dialog makes nesting a bug).
+- **Guards become named checks**: ~10 drifted precondition warnings ("Load an object first." vs "Select an object first.") consolidate into `require_active_object(scene, parent) -> int | None` and `require_objects(scene, parent) -> bool` in the same module — one message each; slots read `index = require_active(...)` / `if index is None: return`.
+- **review_dialog joins the dialect**: its import/export warnings route through the same glue (parent-generic); severity stays warning under the typed rule, so its existing tests keep passing.
+- **Not errors, stay alone**: success-info boxes ("Saved", "Cut Complete"), confirm questions (repair prompt, overwrite prompt), and the deliberate swallows — viewer GL-draw best-effort `except Exception: pass` ×3 and window's advisory watertight probe. They are suppression with a different job, not an error dialect in disguise.
+- **Typing**: `errors.py` joins the strict-mypy tier; no new leniency.
+
+**Build steps:**
+
+- [ ] ① `src/gui/errors.py`: classifier + decorator + show glue (strict tier); convert window's 12 except blocks and review_dialog's 3 error warnings; headless tests — pure classifier cases plus a decorated-slot test asserting one dialog shown, nothing re-raised (QMessageBox monkeypatch precedent: `test_review_dialog`, `test_busy_threading`)
+- [ ] ② Guard consolidation: `require_active_object`/`require_objects` replace the ~10 drifted warnings; README/review-doc tick + build notes
+
+**Files:** new `src/gui/errors.py` · consumers `window.py` (12 except blocks, ~10 guards), `review_dialog.py:256-272, 355`
 
 ---
 
