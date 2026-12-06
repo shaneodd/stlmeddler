@@ -101,10 +101,12 @@ def cut_mesh_at_z(
     all_below = np.all(z_coords <= z_height)
     all_above = np.all(z_coords >= z_height)
 
-    if all_below:
-        return (MeshArrays(np.asarray(mesh.vertices).copy(), np.asarray(mesh.triangles).copy()), None)
-    if all_above:
-        return (None, MeshArrays(np.asarray(mesh.vertices).copy(), np.asarray(mesh.triangles).copy()))
+    if all_below or all_above:
+        whole = MeshArrays(
+            np.asarray(mesh.vertices).copy(),
+            np.asarray(mesh.triangles).copy(),
+        )
+        return (whole, None) if all_below else (None, whole)
 
     def from_trimesh(tri_geom: Any | None) -> MeshArrays | None:
         """Convert a boolean/slice half to arrays with consistent outward winding."""

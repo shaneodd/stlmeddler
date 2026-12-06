@@ -3,7 +3,6 @@
 import numpy as np
 
 
-
 def test_boolean_difference():
     """Test boolean difference operation."""
     from src.mesh_boolean import boolean_difference
@@ -197,8 +196,8 @@ def test_cut_washer_has_no_sliver_faces():
     """
     from pathlib import Path
 
-    from src.mesh_io import load_mesh
     from src.mesh_boolean import cut_mesh_at_z
+    from src.mesh_io import load_mesh
     from src.mesh_repair import mesh_health
 
     mesh = load_mesh(str(Path(__file__).parent / "fixtures" / "washer.stl"))
