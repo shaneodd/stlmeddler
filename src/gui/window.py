@@ -28,6 +28,7 @@ from PyQt5.QtWidgets import (
 )
 
 from .busy import run_busy
+from .errors import report_errors
 from .scene import SceneModel
 from .viewer import MeshViewer
 
@@ -377,6 +378,7 @@ class MainWindow(QMainWindow):
             return
         self.viewer.scene.center_active_on_plate()
 
+    @report_errors("Health check failed")
     def check_mesh_health(self) -> None:
         if self.viewer.scene.active_index < 0:
             QMessageBox.warning(self, "Warning", "Select an object first.")
@@ -385,13 +387,7 @@ class MainWindow(QMainWindow):
 
         obj = self.viewer.scene.get_objects()[self.viewer.scene.active_index]
         work = obj.local_mesh()  # snapshot on the GUI thread for the worker
-        try:
-            report = run_busy(
-                self, "Checking mesh health\u2026", lambda: mesh_health(work)
-            )
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Health check failed: {e}")
-            return
+        report = run_busy(self, "Checking mesh health\u2026", lambda: mesh_health(work))
         # The report is the whole verdict: problems render the detail, ok decides
         # the dialog. Self-intersection SKIP stays visible - an unchecked mesh
         # must not read as a checked-and-healthy one.
@@ -417,21 +413,19 @@ class MainWindow(QMainWindow):
             if answer == QMessageBox.Yes:
                 self._repair_active_object(self.viewer.scene.active_index)
 
+    @report_errors("Automatic repair failed")
     def _repair_active_object(self, index: int) -> None:
         """Run repair_mesh on the object at ``index`` and apply it via the scene."""
         from src.mesh_repair import mesh_health, repair_mesh
 
         obj = self.viewer.scene.get_objects()[index]
         work = obj.local_mesh()  # snapshot on the GUI thread for the worker
-        try:
-            def _work():
-                repaired = repair_mesh(work)
-                return repaired, mesh_health(repaired)
 
-            repaired, after = run_busy(self, "Repairing mesh\u2026", _work)
-        except Exception as e:
-            QMessageBox.critical(self, "Repair failed", f"Automatic repair failed: {e}")
-            return
+        def _work():
+            repaired = repair_mesh(work)
+            return repaired, mesh_health(repaired)
+
+        repaired, after = run_busy(self, "Repairing mesh\u2026", _work)
         if after.ok:
             # Apply through the model so every subscriber hears about it; the
             # STRUCTURE notification rebuilds render caches and repaints.
@@ -459,29 +453,29 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     # File operations
     # ------------------------------------------------------------------ #
+    @report_errors("Failed to open file")
     def open_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Open Mesh", "", "Mesh Files (*.stl *.obj)")
         if not path:
             return
-        try:
-            from src.mesh_io import load_mesh
-            from src.mesh_repair import is_watertight
-            mesh = run_busy(
-                self, f"Loading {Path(path).name}\u2026", lambda: load_mesh(path)
-            )
-            name = self._unique_name(Path(path).stem)
-            self.viewer.scene.add_object(mesh, name=name)  # STRUCTURE refreshes UI
-            try:
-                if not is_watertight(mesh):
-                    self.statusBar().showMessage(
-                        f"'{name}' is not watertight - booleans may fail; run "
-                        "Operations > Check Mesh Health for details", 8000,
-                    )
-            except Exception:
-                pass
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to open file: {e}")
+        from src.mesh_io import load_mesh
+        from src.mesh_repair import is_watertight
 
+        mesh = run_busy(
+            self, f"Loading {Path(path).name}\u2026", lambda: load_mesh(path)
+        )
+        name = self._unique_name(Path(path).stem)
+        self.viewer.scene.add_object(mesh, name=name)  # STRUCTURE refreshes UI
+        try:
+            if not is_watertight(mesh):
+                self.statusBar().showMessage(
+                    f"'{name}' is not watertight - booleans may fail; run "
+                    "Operations > Check Mesh Health for details", 8000,
+                )
+        except Exception:
+            pass  # advisory probe only — never blocks a successful load
+
+    @report_errors("Failed to save file")
     def save_file(self) -> None:
         if not self.viewer.scene.get_objects():
             QMessageBox.warning(self, "Warning", "No mesh loaded to save.")
@@ -491,13 +485,11 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        try:
-            from src.mesh_io import save_mesh
-            merged = self.viewer.scene.merged_mesh()
-            save_mesh(merged, path)
-            QMessageBox.information(self, "Saved", f"Mesh saved to {path}")
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to save file: {e}")
+        from src.mesh_io import save_mesh
+
+        merged = self.viewer.scene.merged_mesh()
+        save_mesh(merged, path)
+        QMessageBox.information(self, "Saved", f"Mesh saved to {path}")
 
     # ------------------------------------------------------------------ #
     # STEP export
@@ -521,6 +513,7 @@ class MainWindow(QMainWindow):
             self.viewer.scene.transformed_vertices(index), obj.tris
         )
 
+    @report_errors("Failed to export STEP")
     def _export_step_dialog(self, verts, faces) -> None:
         path, _ = QFileDialog.getSaveFileName(
             self, "Export STEP", "", "STEP Files (*.step *.stp)"
@@ -530,15 +523,11 @@ class MainWindow(QMainWindow):
         from src.reconstruct_session import normalize_step_path
 
         path = normalize_step_path(path)
-        try:
-            from src.step_ops import mesh_to_step
+        from src.step_ops import mesh_to_step
 
-            result = run_busy(
-                self, "Exporting STEP\u2026", lambda: mesh_to_step(verts, faces, path)
-            )
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to export STEP: {e}")
-            return
+        result = run_busy(
+            self, "Exporting STEP\u2026", lambda: mesh_to_step(verts, faces, path)
+        )
         message = f"STEP exported to {result.path}\n{result.summary}"
         if not result.watertight:
             message += (
@@ -550,6 +539,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     # CAD reconstruction (detect -> review -> rebuild as B-rep)
     # ------------------------------------------------------------------ #
+    @report_errors("Failed to reconstruct CAD")
     def reconstruct_active_cad(self) -> None:
         index = self.viewer.scene.active_index
         if index < 0:
@@ -582,17 +572,13 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        try:
-            from src.cad_build import features_to_step
+        from src.cad_build import features_to_step
 
-            # Reviewed build: the reviewer already dropped or ticked every
-            # partial wall, so the rebuild threshold must not re-apply.
-            built = features_to_step(
-                result.features, normalize_step_path(path), verts=verts, reviewed=True
-            )
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to build STEP: {e}")
-            return
+        # Reviewed build: the reviewer already dropped or ticked every
+        # partial wall, so the rebuild threshold must not re-apply.
+        built = features_to_step(
+            result.features, normalize_step_path(path), verts=verts, reviewed=True
+        )
         QMessageBox.information(
             self, "Reconstruct CAD", f"STEP written to {built.path}\n{built.summary}"
         )
@@ -600,6 +586,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     # Project persistence (.stlproj)
     # ------------------------------------------------------------------ #
+    @report_errors("Failed to open project")
     def open_project(self) -> None:
         if self.viewer.scene.get_objects():
             resp = QMessageBox.question(
@@ -616,14 +603,12 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        try:
-            loaded = SceneModel.load_project(path)
-            # In-place swap keeps the scene instance (and every subscription)
-            # alive; its STRUCTURE notification refreshes list, view and UI.
-            self.viewer.scene.replace_all(loaded.objects, loaded.active_index)
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to open project: {e}")
+        loaded = SceneModel.load_project(path)
+        # In-place swap keeps the scene instance (and every subscription)
+        # alive; its STRUCTURE notification refreshes list, view and UI.
+        self.viewer.scene.replace_all(loaded.objects, loaded.active_index)
 
+    @report_errors("Failed to save project")
     def save_project(self) -> None:
         if not self.viewer.scene.get_objects():
             QMessageBox.warning(self, "Warning", "No objects to save.")
@@ -635,11 +620,8 @@ class MainWindow(QMainWindow):
             return
         if not path.lower().endswith(".stlproj"):
             path += ".stlproj"
-        try:
-            self.viewer.scene.save_project(path)
-            QMessageBox.information(self, "Saved", f"Project saved to {path}")
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to save project: {e}")
+        self.viewer.scene.save_project(path)
+        QMessageBox.information(self, "Saved", f"Project saved to {path}")
 
     def _unique_name(self, base):
         existing = {o.name for o in self.viewer.scene.get_objects()}
@@ -653,6 +635,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     # Operations
     # ------------------------------------------------------------------ #
+    @report_errors("Failed to create primitive")
     def create_primitive(self) -> None:
         from PyQt5.QtWidgets import QDialog
 
@@ -662,13 +645,11 @@ class MainWindow(QMainWindow):
         if dialog.exec_() != QDialog.Accepted:
             return
         shape, kwargs = dialog.values()
-        try:
-            from src.primitives import create_primitive as make_primitive
-            mesh = make_primitive(shape, **kwargs)
-            name = self._unique_name(shape)
-            self.viewer.scene.add_object(mesh, name=name)  # STRUCTURE refreshes UI
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to create primitive: {e}")
+        from src.primitives import create_primitive as make_primitive
+
+        mesh = make_primitive(shape, **kwargs)
+        name = self._unique_name(shape)
+        self.viewer.scene.add_object(mesh, name=name)  # STRUCTURE refreshes UI
 
     def _boolean_op(self, kind):
         scene = self.viewer.scene
@@ -699,72 +680,69 @@ class MainWindow(QMainWindow):
         )
         if not ok or not other_name:
             return
-        try:
-            from src.mesh_boolean import boolean_difference, boolean_union
+        from src.mesh_boolean import boolean_difference, boolean_union
 
-            other_index = scene.get_index(other_name)
-            # Snapshot the operands as detached world-space meshes on the GUI
-            # thread; the worker only ever sees plain arrays.
-            mesh_a = objs[active].world_mesh()
-            mesh_b = objs[other_index].world_mesh()
-            func = boolean_difference if kind == "difference" else boolean_union
-            result = run_busy(self, f"Running {title}\u2026", lambda: func(mesh_a, mesh_b))
+        other_index = scene.get_index(other_name)
+        # Snapshot the operands as detached world-space meshes on the GUI
+        # thread; the worker only ever sees plain arrays.
+        mesh_a = objs[active].world_mesh()
+        mesh_b = objs[other_index].world_mesh()
+        func = boolean_difference if kind == "difference" else boolean_union
+        result = run_busy(self, f"Running {title}\u2026", lambda: func(mesh_a, mesh_b))
 
-            # Apply on the GUI thread through notifying mutators only. Both
-            # operands are consumed; the result is named after A (world-space
-            # geometry, so no auto-align).
-            name_a = objs[active].name
-            scene.remove_by_name(name_a)
-            scene.remove_by_name(other_name)
-            scene.add_object(result, name=self._unique_name(name_a), auto_align=False)
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"{title} operation failed: {e}")
+        # Apply on the GUI thread through notifying mutators only. Both
+        # operands are consumed; the result is named after A (world-space
+        # geometry, so no auto-align).
+        name_a = objs[active].name
+        scene.remove_by_name(name_a)
+        scene.remove_by_name(other_name)
+        scene.add_object(result, name=self._unique_name(name_a), auto_align=False)
 
+    @report_errors("Boolean Difference failed")
     def boolean_difference(self) -> None:
         self._boolean_op("difference")
 
+    @report_errors("Boolean Union failed")
     def boolean_union(self) -> None:
         self._boolean_op("union")
 
     # ------------------------------------------------------------------ #
     # Cut (single unified implementation)
     # ------------------------------------------------------------------ #
+    @report_errors("Failed to cut mesh")
     def perform_cut(self) -> None:
         scene = self.viewer.scene
         if scene.active_index < 0:
             QMessageBox.warning(self, "Warning", "No mesh loaded to cut.")
             return
         z_height = self.cut_z_spin.value()
-        try:
-            from src.mesh_boolean import cut_mesh_at_z
+        from src.mesh_boolean import cut_mesh_at_z
 
-            obj = scene.get_objects()[scene.active_index]
-            base_name = obj.name
-            work = obj.world_mesh()  # snapshot on the GUI thread for the worker
-            bottom, top = run_busy(
-                self, f"Cutting mesh at Z={z_height}\u2026", lambda: cut_mesh_at_z(work, z_height)
-            )
+        obj = scene.get_objects()[scene.active_index]
+        base_name = obj.name
+        work = obj.world_mesh()  # snapshot on the GUI thread for the worker
+        bottom, top = run_busy(
+            self, f"Cutting mesh at Z={z_height}\u2026", lambda: cut_mesh_at_z(work, z_height)
+        )
 
-            # Apply on the GUI thread through notifying mutators only. The
-            # pieces are already world-space geometry, so no auto-align.
-            scene.remove_object(scene.active_index)
-            added: list[str] = []
-            for piece, suffix in ((bottom, "_bottom"), (top, "_top")):
-                if piece is not None and len(piece.vertices):
-                    idx = scene.add_object(
-                        piece, name=self._unique_name(f"{base_name}{suffix}"),
-                        auto_align=False,
-                    )
-                    added.append(scene.get_objects()[idx].name)
-            if added:
-                msg = f"Mesh cut at Z={z_height}. Parts: {', '.join(added)}."
-                QMessageBox.information(self, "Cut Complete", msg)
-            else:
-                QMessageBox.warning(
-                    self, "Cut Result", f"Mesh cut at Z={z_height} but no parts remain."
+        # Apply on the GUI thread through notifying mutators only. The
+        # pieces are already world-space geometry, so no auto-align.
+        scene.remove_object(scene.active_index)
+        added: list[str] = []
+        for piece, suffix in ((bottom, "_bottom"), (top, "_top")):
+            if piece is not None and len(piece.vertices):
+                idx = scene.add_object(
+                    piece, name=self._unique_name(f"{base_name}{suffix}"),
+                    auto_align=False,
                 )
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to cut mesh: {e}")
+                added.append(scene.get_objects()[idx].name)
+        if added:
+            msg = f"Mesh cut at Z={z_height}. Parts: {', '.join(added)}."
+            QMessageBox.information(self, "Cut Complete", msg)
+        else:
+            QMessageBox.warning(
+                self, "Cut Result", f"Mesh cut at Z={z_height} but no parts remain."
+            )
 
     # ------------------------------------------------------------------ #
     # Delete

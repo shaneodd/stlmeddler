@@ -38,7 +38,6 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QTableWidget,
@@ -49,6 +48,8 @@ from PyQt5.QtWidgets import (
 from src.cad_build import wall_worth_rebuilding
 from src.reconstruct import DetectOptions, FeatureSet, SnapList
 from src.reconstruct_session import Accept, Cancel, Redetect, ReviewDecision
+
+from .errors import report_exception
 
 
 def _parse_diameters(text: str) -> list[float]:
@@ -254,7 +255,7 @@ class FeatureReviewDialog(QDialog):
         try:
             snap = SnapList.load(path)
         except Exception as e:
-            QMessageBox.warning(self, "Import failed", str(e))
+            report_exception(self, "Import failed", e)
             return
         self._load_snap_into_editor(snap)
 
@@ -269,7 +270,7 @@ class FeatureReviewDialog(QDialog):
         try:
             self.snap_list().save(path)
         except Exception as e:
-            QMessageBox.warning(self, "Export failed", str(e))
+            report_exception(self, "Export failed", e)
 
     def _reset_snap(self) -> None:
         self._load_snap_into_editor(SnapList.default())
@@ -352,8 +353,8 @@ class QtFeatureReviewer:
         try:
             new_snap = dialog.snap_list()
         except ValueError as e:
-            QMessageBox.warning(
-                self._parent, "Invalid snap list", f"{e}\nKeeping the previous list."
+            report_exception(
+                self._parent, "Invalid snap list", e, note="Keeping the previous list."
             )
             new_snap = None
         return Redetect(opts=dialog.detect_options(), snap=new_snap)
