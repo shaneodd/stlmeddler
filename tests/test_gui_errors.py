@@ -153,6 +153,10 @@ class _SlotHost(QWidget):
     def open_file(self, path: str) -> None:
         self.opened = path
 
+    @report_errors("Failed to fit view")
+    def fit_view(self) -> None:
+        self.fitted = True
+
     @report_errors("Failed to open file")
     def broken_open(self, path: str) -> None:
         raise OSError(2, "No such file or directory", path)
@@ -191,6 +195,33 @@ def test_exploding_slot_goes_critical_and_swallows(qapp, dialogs):
     severity, parent, title, text = dialogs[0]
     assert (severity, parent, title) == ("critical", host, "Unexpected error")
     assert text == "Failed to cut mesh: null shape"
+
+
+def test_zero_arg_slot_survives_the_payload_qt_signals_always_carry(qapp, dialogs):
+    """QAction.triggered emits a checked bool; PyQt passes signal arguments
+    straight through a *args wrapper, so the boundary must drop the extras
+    exactly as Qt itself trims them for undecorated methods."""
+    host = _SlotHost()
+
+    host.fit_view(False)  # what QAction.triggered emits into the slot
+
+    assert host.fitted is True
+    assert dialogs == []
+
+
+def test_decorated_slot_connected_to_triggered_runs_clean(qapp, dialogs):
+    """The real signal->slot path: triggering must invoke the slot, not
+    deliver a 'Failed to open file' dialog about a stray bool."""
+    from PyQt5.QtWidgets import QAction
+
+    host = _SlotHost()
+    action = QAction()
+    action.triggered.connect(host.fit_view)
+
+    action.trigger()
+
+    assert host.fitted is True
+    assert dialogs == []
 
 
 # --------------------------------------------------------------------- #

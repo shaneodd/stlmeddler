@@ -11,11 +11,12 @@ message each.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import wraps
 from logging import getLogger
-from typing import TYPE_CHECKING, Literal, ParamSpec
+from typing import TYPE_CHECKING, Any, Literal, ParamSpec
 
 from PyQt5.QtWidgets import QMessageBox, QWidget
 
@@ -89,13 +90,30 @@ def report_errors(
     ``self``); on exception the dialect classifies, shows one dialog against
     that widget, and swallows — slots must not propagate into Qt. Decorated
     slots are void: their result on the failure path would be meaningless.
+
+    The wrapper also mirrors Qt's own slot adaptation: a slot may declare
+    fewer positional parameters than its signal emits. PyQt performs that
+    trimming for plain methods by reading ``co_argcount``, but it sees a
+    ``*args`` wrapper as variadic and passes *all* signal arguments (it
+    ignores ``functools.wraps`` and ``__signature__``), so the boundary
+    drops the extras itself. Without this, ``triggered.emit(checked)``
+    would hand a stray bool to every zero-argument slot.
     """
 
     def decorate(slot: Callable[P, None]) -> Callable[P, None]:
+        params = inspect.signature(slot).parameters
+        has_varargs = any(p.kind is p.VAR_POSITIONAL for p in params.values())
+        max_positional = sum(
+            p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in params.values()
+        )
+
         @wraps(slot)
         def boundary(*args: P.args, **kwargs: P.kwargs) -> None:
+            call_args: tuple[Any, ...] = args
+            if not has_varargs and len(call_args) > max_positional:
+                call_args = call_args[:max_positional]
             try:
-                slot(*args, **kwargs)
+                slot(*call_args, **kwargs)
             except Exception as exc:  # noqa: BLE001 — the whole point is to catch all
                 report_exception(args[0] if args else None, context, exc)
 
