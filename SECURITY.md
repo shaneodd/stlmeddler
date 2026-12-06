@@ -22,7 +22,7 @@ snap-list JSON) are treated as hostile:
   traversal cannot escape them.
 
 These behaviours have regression tests in `tests/test_scene.py`,
-`tests/test_load_save.py` and `tests/test_reconstruct.py`.
+`tests/test_mesh_io.py` and `tests/test_reconstruct.py`.
 
 ## Known limits
 

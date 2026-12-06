@@ -12,8 +12,68 @@ import pytest
 
 
 def _cube(size=1.0):
-    from src.mesh_ops import create_primitive
+    from src.primitives import create_primitive
     return create_primitive("cube", size=size)
+
+
+# --------------------------------------------------------------------- #
+# Cut / boolean application (the composition MainWindow performs)
+#
+# The scene no longer owns composite cut/boolean methods: the GUI runs pure
+# the mesh modules on a worker thread and applies results through notifying mutators.
+# These helpers mirror that flow so the behavioral contract stays pinned at
+# the model level without Qt.
+# --------------------------------------------------------------------- #
+def _unique_name(m, base):
+    existing = {o.name for o in m.objects}
+    if base not in existing:
+        return base
+    i = 1
+    while f"{base}_{i}" in existing:
+        i += 1
+    return f"{base}_{i}"
+
+
+def _apply_cut(m, z_height):
+    """Cut the active object at ``z_height``; returns added names."""
+    from src.mesh_boolean import cut_mesh_at_z
+
+    obj = m.objects[m.active_index]
+    base_name = obj.name
+    bottom, top = cut_mesh_at_z(obj.world_mesh(), z_height)
+    m.remove_object(m.active_index)
+    added = []
+    for piece, suffix in ((bottom, "_bottom"), (top, "_top")):
+        if piece is not None and len(piece.vertices):
+            idx = m.add_object(
+                piece, name=_unique_name(m, f"{base_name}{suffix}"), auto_align=False
+            )
+            added.append(m.objects[idx].name)
+    return added
+
+
+def _apply_boolean(m, other_index, kind):
+    """Boolean the active object (A) with another (B); returns result name.
+
+    Invalid operands return None with the scene unchanged.
+    """
+    from src.mesh_boolean import boolean_difference, boolean_union
+
+    active = m.active_index
+    if not (0 <= active < len(m.objects)):
+        return None
+    if other_index == active or not (0 <= other_index < len(m.objects)):
+        return None
+
+    name_a = m.objects[active].name
+    name_b = m.objects[other_index].name
+    func = boolean_difference if kind == "difference" else boolean_union
+    result = func(m.objects[active].world_mesh(), m.objects[other_index].world_mesh())
+
+    m.remove_by_name(name_a)
+    m.remove_by_name(name_b)
+    idx = m.add_object(result, name=_unique_name(m, name_a), auto_align=False)
+    return m.objects[idx].name
 
 
 # --------------------------------------------------------------------- #
@@ -99,18 +159,17 @@ def test_rotate_only_affects_active_object():
 
 
 def test_align_active_to_plate_sets_min_z_zero():
-    import open3d as o3d
-
     from src.gui.scene import SceneModel
+    from src.mesh_like import MeshArrays
 
     s = SceneModel()
-    obj = _cube(size=2.0)
+    cube = _cube(size=2.0)
     # Lift the mesh so it floats above the plate.
-    v = np.asarray(obj.vertices).copy()
+    v = np.asarray(cube.vertices).copy()
     v[:, 2] += 10.0
-    obj.vertices = o3d.utility.Vector3dVector(v)
+    lifted = MeshArrays(v, np.asarray(cube.triangles))
 
-    s.add_object(obj, auto_align=False)
+    s.add_object(lifted, auto_align=False)
     assert s.transformed_vertices(0)[:, 2].min() == pytest.approx(10.0)
 
     s.align_active_to_plate()
@@ -125,10 +184,10 @@ def test_cut_produces_two_distinct_named_objects():
 
     s = SceneModel()
     s.add_object(_cube(size=2.0), name="block")  # spans z[0,2] after align
-    added = s.cut_active_at_z(1.0)
+    added = _apply_cut(s, 1.0)
 
     assert len(added) == 2
-    names = {o["name"] for o in s.get_objects()}
+    names = {o.name for o in s.get_objects()}
     assert "block_bottom" in names and "block_top" in names
     assert "block" not in names  # original replaced
 
@@ -138,7 +197,7 @@ def test_cut_outside_bounds_yields_single_part():
 
     s = SceneModel()
     s.add_object(_cube(size=2.0), name="block")
-    added = s.cut_active_at_z(100.0)  # plane above the whole mesh
+    added = _apply_cut(s, 100.0)  # plane above the whole mesh
 
     assert len(added) == 1
     assert s.get_index("block_bottom") >= 0
@@ -149,7 +208,7 @@ def test_cut_outside_bounds_yields_single_part():
 # --------------------------------------------------------------------- #
 def test_export_reflects_transformed_arrangement():
     from src.gui.scene import SceneModel
-    from src.mesh_ops import load_mesh, save_mesh
+    from src.mesh_io import load_mesh, save_mesh
 
     s = SceneModel()
     s.add_object(_cube(size=1.0), name="A")
@@ -200,7 +259,7 @@ def test_project_roundtrip_preserves_state(tmp_path):
     m.set_active(0)
 
     snap = [
-        (o["name"], tuple(o["color"]), o["rot_x"], o["trans_z"], np.asarray(o["verts"]).copy())
+        (o.name, tuple(o.color), o.rot_x, o.trans_z, np.asarray(o.verts).copy())
         for o in m.objects
     ]
     path = str(tmp_path / "proj.stlproj")
@@ -210,11 +269,11 @@ def test_project_roundtrip_preserves_state(tmp_path):
     assert len(loaded.objects) == 2
     assert loaded.active_index == 0
     for (name, color, rx, tz, verts), obj in zip(snap, loaded.objects, strict=True):
-        assert obj["name"] == name
-        assert np.allclose(color, obj["color"])
-        assert obj["rot_x"] == pytest.approx(rx)
-        assert obj["trans_z"] == pytest.approx(tz)
-        assert np.allclose(verts, obj["verts"])
+        assert obj.name == name
+        assert np.allclose(color, obj.color)
+        assert obj.rot_x == pytest.approx(rx)
+        assert obj.trans_z == pytest.approx(tz)
+        assert np.allclose(verts, obj.verts)
 
 
 def test_project_roundtrip_with_cut_parts(tmp_path):
@@ -222,7 +281,7 @@ def test_project_roundtrip_with_cut_parts(tmp_path):
 
     m = SceneModel()
     m.add_object(_cube(size=2.0), name="block")  # spans z[0,2] after align
-    added = m.cut_active_at_z(1.0)
+    added = _apply_cut(m, 1.0)
     assert len(added) == 2
 
     before_bounds = np.asarray(m.merged_mesh().vertices).max(axis=0)
@@ -230,7 +289,7 @@ def test_project_roundtrip_with_cut_parts(tmp_path):
     m.save_project(path)
     loaded = SceneModel.load_project(path)
 
-    names = {o["name"] for o in loaded.objects}
+    names = {o.name for o in loaded.objects}
     assert {"block_bottom", "block_top"} == names
     after_bounds = np.asarray(loaded.merged_mesh().vertices).max(axis=0)
     assert np.allclose(before_bounds, after_bounds, atol=1e-6)
@@ -262,8 +321,8 @@ def test_matrix_override_baked_on_save(tmp_path):
     loaded = SceneModel.load_project(path)
 
     # Override baked into base geometry; transform emitted as identity.
-    assert np.allclose(loaded.objects[0]["verts"], world_before)
-    assert loaded.objects[0]["trans_x"] == pytest.approx(0.0)
+    assert np.allclose(loaded.objects[0].verts, world_before)
+    assert loaded.objects[0].trans_x == pytest.approx(0.0)
 
 
 # --------------------------------------------------------------------- #
@@ -282,21 +341,21 @@ def _two_overlapping_boxes():
 
 def test_boolean_union_consumes_both_operands():
     m = _two_overlapping_boxes()
-    result = m.boolean_active_with(1, "union")
+    result = _apply_boolean(m, 1, "union")
 
     assert result == "A"
     assert len(m.objects) == 1
-    assert m.objects[0]["name"] == "A"
-    assert len(m.objects[0]["verts"]) > 0
+    assert m.objects[0].name == "A"
+    assert len(m.objects[0].verts) > 0
 
 
 def test_boolean_difference_consumes_both_operands():
     m = _two_overlapping_boxes()
-    result = m.boolean_active_with(1, "difference")
+    result = _apply_boolean(m, 1, "difference")
 
     assert result == "A"
     assert len(m.objects) == 1
-    assert len(m.objects[0]["verts"]) > 0
+    assert len(m.objects[0].verts) > 0
 
 
 def test_boolean_removal_is_index_order_independent():
@@ -309,19 +368,19 @@ def test_boolean_removal_is_index_order_independent():
     m.add_object(_cube(size=1.0), name="B", auto_align=False)
     m.set_active(1)  # B active, A (index 0) is the other operand
 
-    result = m.boolean_active_with(0, "union")
+    result = _apply_boolean(m, 0, "union")
     assert result == "B"
     assert len(m.objects) == 1
 
 
 def test_boolean_invalid_operand_index_is_noop():
     m = _two_overlapping_boxes()
-    before = [o["name"] for o in m.objects]
+    before = [o.name for o in m.objects]
 
     # self index (active is 0) and out-of-range both return None, scene unchanged.
-    assert m.boolean_active_with(0, "union") is None
-    assert m.boolean_active_with(99, "difference") is None
-    assert [o["name"] for o in m.objects] == before
+    assert _apply_boolean(m, 0, "union") is None
+    assert _apply_boolean(m, 99, "difference") is None
+    assert [o.name for o in m.objects] == before
 
 
 def test_cut_pieces_are_watertight_volumes():
@@ -333,11 +392,11 @@ def test_cut_pieces_are_watertight_volumes():
 
     m = SceneModel()
     m.add_object(_cube(size=2.0), name="A")
-    added = m.cut_active_at_z(1.0)
+    added = _apply_cut(m, 1.0)
     assert len(added) == 2
     for i, o in enumerate(m.objects):
-        tri = trimesh.Trimesh(vertices=m.transformed_vertices(i), faces=o["tris"], process=False)
-        assert tri.is_watertight and tri.is_volume, (o["name"], tri.is_winding_consistent)
+        tri = trimesh.Trimesh(vertices=m.transformed_vertices(i), faces=o.tris, process=False)
+        assert tri.is_watertight and tri.is_volume, (o.name, tri.is_winding_consistent)
 
 
 def test_boolean_after_cut_and_move_succeeds():
@@ -348,15 +407,15 @@ def test_boolean_after_cut_and_move_succeeds():
     for kind in ("union", "difference"):
         m = SceneModel()
         m.add_object(_cube(size=2.0), name="A")
-        added = m.cut_active_at_z(1.0)
+        added = _apply_cut(m, 1.0)
         m.add_object(_cube(size=3.0), name="B", auto_align=False)
 
         part = added[0]
         m.set_active(m.get_index(part))
         m.translate([4.0, -2.0, 1.5])
-        result = m.boolean_active_with(m.get_index("B"), kind)
+        result = _apply_boolean(m, m.get_index("B"), kind)
 
-        names = [o["name"] for o in m.objects]
+        names = [o.name for o in m.objects]
         assert result == part, (kind, result)
         assert len(names) == 2 and "B" not in names, (kind, names)
 
@@ -431,12 +490,10 @@ def _box():
 
 
 def _face_world_normal(m, obj_index, tri_index):
-    from src.gui.scene import model_matrix
-
     obj = m.objects[obj_index]
-    M = obj.get("matrix_override", model_matrix(obj))
-    tri = obj["tris"][tri_index]
-    v = obj["verts"]
+    M = obj.model_matrix()
+    tri = obj.tris[tri_index]
+    v = obj.verts
     n = np.cross(v[tri[1]] - v[tri[0]], v[tri[2]] - v[tri[0]])
     n = (M[:3, :3] @ n)
     return n / np.linalg.norm(n)
@@ -451,7 +508,7 @@ def test_align_face_to_plate_top_face_flips_box_flat():
 
     world = m.transformed_vertices(0)
     assert np.allclose(_face_world_normal(m, 0, 2), [0.0, 0.0, -1.0], atol=1e-9)
-    tri_verts = world[m.objects[0]["tris"][2]]
+    tri_verts = world[m.objects[0].tris[2]]
     assert np.allclose(tri_verts[:, 2], 0.0, atol=1e-9)  # clicked face on the plate
     assert world[:, 2].min() >= -1e-9  # nothing below the plate
     extents = sorted(world.max(axis=0) - world.min(axis=0))
@@ -467,15 +524,13 @@ def test_align_face_to_plate_side_face_lays_box_down():
 
     world = m.transformed_vertices(0)
     assert np.allclose(_face_world_normal(m, 0, 10), [0.0, 0.0, -1.0], atol=1e-9)
-    tri_verts = world[m.objects[0]["tris"][10]]
+    tri_verts = world[m.objects[0].tris[10]]
     assert np.allclose(tri_verts[:, 2], 0.0, atol=1e-9)
     assert world[:, 2].min() >= -1e-9
     extents = sorted(world.max(axis=0) - world.min(axis=0))
     assert np.allclose(extents, [2.0, 2.0, 3.0])
     # longest face edge snapped to an axis -> rotation columns are +-unit axes
-    from src.gui.scene import model_matrix
-
-    R = model_matrix(m.objects[0])[:3, :3]
+    R = m.objects[0].model_matrix()[:3, :3]
     assert np.allclose(np.sort(np.abs(R), axis=0)[-1], 1.0, atol=1e-9)
     assert np.allclose(np.sort(np.abs(R), axis=0)[:-1], 0.0, atol=1e-9)
 
@@ -513,12 +568,12 @@ def test_align_face_to_plate_view_dir_fixes_inside_out_winding():
     # matches the target, so the box stays put with the face on top.
     assert m.align_face_to_plate(2)
     world = m.transformed_vertices(0)
-    assert np.allclose(world[m.objects[0]["tris"][2]][:, 2], 3.0, atol=1e-9)
+    assert np.allclose(world[m.objects[0].tris[2]][:, 2], 3.0, atol=1e-9)
 
     # With the view direction (looking down), the normal is treated as inside-out.
     assert m.align_face_to_plate(2, view_dir=(0.0, 0.0, -1.0))
     world = m.transformed_vertices(0)
-    assert np.allclose(world[m.objects[0]["tris"][2]][:, 2], 0.0, atol=1e-9)
+    assert np.allclose(world[m.objects[0].tris[2]][:, 2], 0.0, atol=1e-9)
     assert world[:, 2].min() >= -1e-9
 
 
@@ -538,12 +593,12 @@ def test_align_face_to_plate_keeps_euler_transform_in_sync():
     m = SceneModel()
     m.add_object(_box(), name="box", auto_align=False)
     m.apply_transform(np.eye(4))  # force a matrix_override first
-    assert "matrix_override" in m.objects[0]
+    assert m.objects[0].matrix_override is not None
     assert m.align_face_to_plate(10)
-    assert "matrix_override" not in m.objects[0]  # decomposed back to euler + translation
+    assert m.objects[0].matrix_override is None  # decomposed back to euler + translation
     # Euler + translation still reproduce the aligned pose: clicked face on the plate.
     world = m.transformed_vertices(0)
-    tri_verts = world[m.objects[0]["tris"][10]]
+    tri_verts = world[m.objects[0].tris[10]]
     assert np.allclose(tri_verts[:, 2], 0.0, atol=1e-9)
 
 
@@ -569,7 +624,7 @@ def test_center_on_plate_moves_offcenter_object_to_origin():
     assert abs(min_z) < 1e-9  # resting on the plate
     # Box spans 0..2 in its local frame, so its centre sits at local (1, 1).
     t = m.get_transform()
-    assert abs(t["trans_x"] - (-1.0)) < 1e-9 and abs(t["trans_y"] - (-1.0)) < 1e-9
+    assert abs(t.trans_x - (-1.0)) < 1e-9 and abs(t.trans_y - (-1.0)) < 1e-9
 
 
 def test_center_on_plate_keeps_rotation():
@@ -578,11 +633,11 @@ def test_center_on_plate_keeps_rotation():
     m = SceneModel()
     m.add_object(_box(), name="box", auto_align=False)
     m.rotate([0.0, 0.0, 1.0], np.pi / 4.0)
-    rot_before = (m.objects[0]["rot_x"], m.objects[0]["rot_y"], m.objects[0]["rot_z"])
+    rot_before = (m.objects[0].rot_x, m.objects[0].rot_y, m.objects[0].rot_z)
     m.translate([7.0, -3.0, 0.0])
 
     assert m.center_active_on_plate()
-    assert (m.objects[0]["rot_x"], m.objects[0]["rot_y"], m.objects[0]["rot_z"]) == rot_before
+    assert (m.objects[0].rot_x, m.objects[0].rot_y, m.objects[0].rot_z) == rot_before
     center, min_z = _centered_bounds(m)
     assert np.allclose(center[:2], [0.0, 0.0], atol=1e-9)
     assert abs(min_z) < 1e-9
@@ -598,10 +653,10 @@ def test_center_on_plate_decomposes_matrix_override():
     yaw[:2, :2] = [[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]]
     yaw[0, 3] = 50.0
     m.apply_transform(yaw)  # forces matrix_override
-    assert "matrix_override" in m.objects[0]
+    assert m.objects[0].matrix_override is not None
 
     assert m.center_active_on_plate()
-    assert "matrix_override" not in m.objects[0]
+    assert m.objects[0].matrix_override is None
     center, min_z = _centered_bounds(m)
     assert np.allclose(center[:2], [0.0, 0.0], atol=1e-9)
     assert abs(min_z) < 1e-9
@@ -642,7 +697,7 @@ def test_pick_surface_returns_exact_world_point():
     hit = m.pick_surface(np.array([1.0, 1.0, 10.0]), np.array([0.0, 0.0, -1.0]))
     assert hit is not None
     obj_index, tri_row, point = hit
-    assert obj_index == 0 and 0 <= tri_row < len(m.objects[0]["tris"])
+    assert obj_index == 0 and 0 <= tri_row < len(m.objects[0].tris)
     assert np.allclose(point, [1.0, 1.0, 3.0], atol=1e-9)  # lands on the top face
 
 
@@ -664,7 +719,7 @@ def test_new_object_defaults_to_unit_scale():
     s = SceneModel()
     s.add_object(_box(), name="box", auto_align=False)
     t = s.get_transform()
-    assert (t["scale_x"], t["scale_y"], t["scale_z"]) == (1.0, 1.0, 1.0)
+    assert (t.scale_x, t.scale_y, t.scale_z) == (1.0, 1.0, 1.0)
     assert s.get_dimensions() == pytest.approx((2.0, 2.0, 3.0))
 
 
@@ -740,11 +795,12 @@ def test_set_dimensions_skips_degenerate_axis():
     s = SceneModel()
     s.add_object(_box(), name="plate")
     # Flatten Z so the local extent is zero.
-    s.objects[0]["verts"] = s.objects[0]["verts"].copy()
-    s.objects[0]["verts"][:, 2] = 0.0
+    flat = s.objects[0].verts.copy()
+    flat[:, 2] = 0.0
+    s.objects[0].set_geometry(flat, s.objects[0].tris)
 
     assert s.set_dimensions(width=4.0, height=2.0)  # height must be skipped
-    assert s.objects[0]["scale_z"] == pytest.approx(1.0)
+    assert s.objects[0].scale_z == pytest.approx(1.0)
     w, _d, h = s.get_dimensions()
     assert w == pytest.approx(4.0) and h == pytest.approx(0.0)
 
@@ -766,7 +822,7 @@ def test_project_scale_roundtrip(tmp_path):
 
     loaded = SceneModel.load_project(path)
     obj = loaded.objects[0]
-    assert (obj["scale_x"], obj["scale_y"], obj["scale_z"]) == (2.0, 0.5, 1.0)
+    assert (obj.scale_x, obj.scale_y, obj.scale_z) == (2.0, 0.5, 1.0)
     assert loaded.get_dimensions() == pytest.approx((4.0, 1.0, 3.0))
 
 
@@ -782,7 +838,7 @@ def test_project_without_scale_loads_as_unit(tmp_path):
     # Hand-build a v1 manifest that predates the scale fields.
     m = SceneModel()
     m.add_object(_box(), name="box", auto_align=False)
-    verts, tris = m.objects[0]["verts"], m.objects[0]["tris"]
+    verts, tris = m.objects[0].verts, m.objects[0].tris
     path = str(tmp_path / "legacy.stlproj")
     with zipfile.ZipFile(path, "w") as zf:
         buf = io.BytesIO()
@@ -800,7 +856,7 @@ def test_project_without_scale_loads_as_unit(tmp_path):
 
     loaded = SceneModel.load_project(path)
     obj = loaded.objects[0]
-    assert (obj["scale_x"], obj["scale_y"], obj["scale_z"]) == (1.0, 1.0, 1.0)
+    assert (obj.scale_x, obj.scale_y, obj.scale_z) == (1.0, 1.0, 1.0)
     assert loaded.get_dimensions() == pytest.approx((2.0, 2.0, 3.0))
 
 
@@ -818,7 +874,7 @@ def test_matrix_override_bake_clears_scale_on_save(tmp_path):
     m.save_project(path)
     loaded = SceneModel.load_project(path)
     obj = loaded.objects[0]
-    assert (obj["scale_x"], obj["scale_y"], obj["scale_z"]) == (1.0, 1.0, 1.0)
+    assert (obj.scale_x, obj.scale_y, obj.scale_z) == (1.0, 1.0, 1.0)
     assert np.allclose(loaded.transformed_vertices(0)[:, 0].max(), 13.0)  # 3*2 + 7
 
 
@@ -955,7 +1011,7 @@ def test_load_project_rejects_zip_bomb_budget(tmp_path, monkeypatch):
     """
     import src.gui.scene as scene_mod
     from src.gui.scene import SceneModel
-    from src.mesh_ops import create_primitive
+    from src.primitives import create_primitive
 
     path = tmp_path / "bomb.stlproj"
     m = SceneModel()

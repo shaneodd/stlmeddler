@@ -1,22 +1,36 @@
 """Pure-Python ray-picking maths for 3D click-to-select.
 
-No Qt/OpenGL here: given a camera description (the same parameters the viewer uses
-to render) and a pixel, :func:`screen_to_world_ray` produces a world-space ray that
-matches what is drawn; :func:`ray_aabb` and :func:`ray_triangles_nearest` intersect
-it against geometry. Keeping this display-free makes selection testable headlessly.
+No Qt/OpenGL here: given the shared :class:`~src.gui.camera.CameraState` and a
+pixel, :func:`screen_to_world_ray` produces a world-space ray that matches what
+is drawn; :func:`ray_aabb` and :func:`ray_triangles_nearest` intersect it
+against geometry. Keeping this display-free makes selection testable headlessly.
 
 Matrices use the column-vector convention (``clip = P @ M @ v``) to match OpenGL's
-fixed-function pipeline exactly, so picking stays aligned with rendering.
+fixed-function pipeline exactly, so picking stays aligned with rendering: both
+derive their matrices from the same camera state by construction.
 """
 
 from __future__ import annotations
 
-import math
-from collections.abc import Sequence
+from dataclasses import dataclass
 
 import numpy as np
 
+from .camera import CameraState
+
 EPS = 1e-9
+
+
+@dataclass(frozen=True)
+class Measurement:
+    """A completed two-point surface reading in world millimetres."""
+
+    a: np.ndarray
+    b: np.ndarray
+
+    @property
+    def distance(self) -> float:
+        return float(np.linalg.norm(self.b - self.a))
 
 
 def perspective_from_frustum(
@@ -37,40 +51,6 @@ def perspective_from_frustum(
     return p
 
 
-def _rot_x(a_deg: float) -> np.ndarray:
-    c, s = math.cos(math.radians(a_deg)), math.sin(math.radians(a_deg))
-    return np.array([[1, 0, 0, 0], [0, c, -s, 0], [0, s, c, 0], [0, 0, 0, 1]], dtype=float)
-
-
-def _rot_y(a_deg: float) -> np.ndarray:
-    c, s = math.cos(math.radians(a_deg)), math.sin(math.radians(a_deg))
-    return np.array([[c, 0, s, 0], [0, 1, 0, 0], [-s, 0, c, 0], [0, 0, 0, 1]], dtype=float)
-
-
-def _rot_z(a_deg: float) -> np.ndarray:
-    c, s = math.cos(math.radians(a_deg)), math.sin(math.radians(a_deg))
-    return np.array([[c, -s, 0, 0], [s, c, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]], dtype=float)
-
-
-def modelview_matrix(
-    zoom: float,
-    rot_x_deg: float,
-    rot_y_deg: float,
-    rot_z_deg: float,
-    center: Sequence[float] = (0.0, 0.0, 0.0),
-) -> np.ndarray:
-    """Replicate the viewer's modelview: ``T(0,0,-3*zoom) @ Rx @ Ry @ Rz @ T(-center)``.
-
-    ``center`` is the orbit pivot: the world point the camera looks at, which the
-    view maps onto the eye-space origin before being pushed back by ``3 * zoom``.
-    """
-    t = np.eye(4, dtype=float)
-    t[2, 3] = -3.0 * zoom
-    t_center = np.eye(4, dtype=float)
-    t_center[:3, 3] = -np.asarray(center, dtype=float)
-    return t @ _rot_x(rot_x_deg) @ _rot_y(rot_y_deg) @ _rot_z(rot_z_deg) @ t_center
-
-
 def _unproject(inv_mvp: np.ndarray, ndc_x: float, ndc_y: float, ndc_z: float) -> np.ndarray | None:
     clip = np.array([ndc_x, ndc_y, ndc_z, 1.0], dtype=float)
     p = inv_mvp @ clip
@@ -80,33 +60,18 @@ def _unproject(inv_mvp: np.ndarray, ndc_x: float, ndc_y: float, ndc_z: float) ->
 
 
 def screen_to_world_ray(
-    *,
-    width: int,
-    height: int,
-    x_px: float,
-    y_px: float,
-    zoom: float,
-    rot_x_deg: float,
-    rot_y_deg: float,
-    rot_z_deg: float,
-    center: Sequence[float] = (0.0, 0.0, 0.0),
-    left: float,
-    right: float,
-    bottom: float,
-    top: float,
-    near: float,
-    far: float,
+    camera: CameraState, width: int, height: int, x_px: float, y_px: float
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Return ``(origin, direction)`` of the world-space ray through pixel (x_px, y_px).
 
-    ``direction`` is unit length. ``center`` is the orbit pivot used by the viewer.
-    Returns None for a degenerate viewport or ray.
+    ``direction`` is unit length. The frustum and modelview come from the same
+    :class:`CameraState` the viewer renders with, so the ray always matches the
+    drawn image. Returns None for a degenerate viewport or ray.
     """
     if width <= 0 or height <= 0:
         return None
-    proj = perspective_from_frustum(left, right, bottom, top, near, far)
-    modelview = modelview_matrix(zoom, rot_x_deg, rot_y_deg, rot_z_deg, center)
-    inv_mvp = np.linalg.inv(proj @ modelview)
+    proj = perspective_from_frustum(*camera.frustum(width, height))
+    inv_mvp = np.linalg.inv(proj @ camera.modelview())
 
     ndc_x = 2.0 * x_px / width - 1.0
     ndc_y = 1.0 - 2.0 * y_px / height  # Qt's y is top-down; GL's is bottom-up
@@ -182,3 +147,17 @@ def ray_triangles_nearest(
     hit_indices = np.flatnonzero(hit)
     best = hit_indices[np.argmin(t[hit_indices])]
     return float(t[best]), int(best)
+
+
+def snap_to_vertex(point: np.ndarray, tri_verts: np.ndarray, threshold: float) -> np.ndarray:
+    """Snap a surface point to the nearest triangle corner within ``threshold``.
+
+    Pure geometry (no camera): measure mode uses this so clicks land exactly on
+    mesh corners when the cursor is close enough to one; otherwise the raw hit
+    point is returned unchanged.
+    """
+    distances = np.linalg.norm(tri_verts - point, axis=1)
+    nearest = int(np.argmin(distances))
+    if threshold > 0.0 and distances[nearest] <= threshold:
+        return np.asarray(tri_verts[nearest], dtype=float)
+    return np.asarray(point, dtype=float)

@@ -1,4 +1,8 @@
-"""Headless tests for the measure-mode helpers and interaction state machine."""
+"""Headless tests for the measure-mode interaction state machine.
+
+Clicks are delivered as synthetic Qt mouse events so they cross the widget's
+real press/release handlers, not private methods.
+"""
 
 import os
 from types import SimpleNamespace
@@ -10,6 +14,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 pytest.importorskip("PyQt5")
 
+from PyQt5.QtCore import QPoint, Qt  # noqa: E402
+from PyQt5.QtTest import QTest  # noqa: E402
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 BOX_TRIS = np.array(
@@ -45,34 +51,15 @@ def _viewer(qapp):
     return viewer
 
 
-def test_world_per_pixel_scales_with_distance():
-    from src.gui.viewer import MeshViewer
-
-    near = MeshViewer._world_per_pixel(3.0, 400)
-    far = MeshViewer._world_per_pixel(30.0, 400)
-    assert far == pytest.approx(near * 10)
-    assert MeshViewer._world_per_pixel(3.0, 0) == 0.0
-
-
-def test_snap_to_vertex_snaps_near_corner():
-    from src.gui.viewer import MeshViewer
-
-    tri = np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0]], dtype=float)
-    snapped = MeshViewer._snap_to_vertex(np.array([0.05, 0.05, 0.0]), tri, threshold=0.2)
-    assert np.allclose(snapped, [0, 0, 0])
-
-
-def test_snap_to_vertex_keeps_raw_point_when_far():
-    from src.gui.viewer import MeshViewer
-
-    tri = np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0]], dtype=float)
-    raw = MeshViewer._snap_to_vertex(np.array([0.7, 0.7, 0.0]), tri, threshold=0.2)
-    assert np.allclose(raw, [0.7, 0.7, 0.0])
+def _click(viewer, x: int, y: int) -> None:
+    QTest.mouseClick(
+        viewer, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(x, y)
+    )
 
 
 def test_measure_state_machine(qapp):
     viewer = _viewer(qapp)
-    viewer.add_object(_box(), name="box", auto_align=False)
+    viewer.scene.add_object(_box(), name="box", auto_align=False)
 
     signals = []
     viewer.measure_done.connect(lambda: signals.append(1))
@@ -82,18 +69,18 @@ def test_measure_state_machine(qapp):
     assert "first point" in viewer._help_label.text()
 
     # First click near a top corner -> sets A (snapped to a vertex).
-    viewer._measure_click(200, 200)
+    _click(viewer, 200, 200)
     assert viewer._measure_a is not None
     assert viewer._measure_b is None
     assert "second point" in viewer._help_label.text()
 
     # Second click on a different corner -> sets B and reports a distance in mm.
-    viewer._measure_click(230, 200)
+    _click(viewer, 230, 200)
     assert viewer._measure_b is not None
     assert "mm" in viewer._help_label.text()
 
     # A third click starts a fresh measurement (B cleared back to pending).
-    viewer._measure_click(180, 210)
+    _click(viewer, 180, 210)
     assert viewer._measure_b is None
     assert "second point" in viewer._help_label.text()
 
@@ -105,15 +92,15 @@ def test_measure_state_machine(qapp):
 
 def test_measure_click_ignores_empty_space(qapp):
     viewer = _viewer(qapp)
-    viewer.add_object(_box(), name="box", auto_align=False)
+    viewer.scene.add_object(_box(), name="box", auto_align=False)
     viewer.start_measure_mode()
-    viewer._measure_click(3, 3)  # empty corner: no geometry
+    _click(viewer, 3, 3)  # empty corner: no geometry
     assert viewer._measure_a is None
 
 
 def test_starting_measure_cancels_face_pick(qapp):
     viewer = _viewer(qapp)
-    viewer.add_object(_box(), name="box", auto_align=False)
+    viewer.scene.add_object(_box(), name="box", auto_align=False)
     viewer.start_face_pick_mode()
     viewer.start_measure_mode()
     assert viewer.measure_mode

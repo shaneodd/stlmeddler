@@ -1,11 +1,79 @@
-"""Test mesh cutting operations."""
+"""Volume booleans and planar cut (src.mesh_boolean)."""
 
 import numpy as np
 
 
+def test_boolean_difference():
+    """Test boolean difference operation."""
+    from src.mesh_boolean import boolean_difference
+    from src.primitives import create_primitive
+
+    cube1 = create_primitive("cube", size=2.0)
+    cube2 = create_primitive("cube", size=1.0)
+
+    result = boolean_difference(cube1, cube2)
+
+    assert len(result.vertices) > 0
+    assert len(result.triangles) > 0
+
+
+def test_boolean_union():
+    """Test boolean union operation."""
+    from src.mesh_boolean import boolean_union
+    from src.primitives import create_primitive
+
+    cube1 = create_primitive("cube", size=2.0)
+    cube2 = create_primitive("cube", size=1.0)
+
+    result = boolean_union(cube1, cube2)
+
+    assert len(result.vertices) > 0
+    assert len(result.triangles) > 0
+
+
+def test_boolean_difference_sphere_from_cube():
+    """Test subtracting a sphere from a cube."""
+    from src.mesh_boolean import boolean_difference
+    from src.primitives import create_primitive
+
+    # Create a larger cube
+    cube = create_primitive("cube", size=2.0)
+    # Create a smaller sphere that fits inside the cube
+    sphere = create_primitive("sphere", radius=0.5)
+
+    result = boolean_difference(cube, sphere)
+
+    assert len(result.vertices) > 0
+    assert len(result.vertices) > 0
+    # The result should have fewer triangles than the original cube (cube has 12, sphere has ~760)
+    # After subtraction we expect a mesh with a spherical cavity
+
+
+def test_boolean_union_separate_cubes():
+    """Test union of two separate (non-overlapping) cubes."""
+    from src.mesh_boolean import boolean_union
+    from src.primitives import create_primitive
+
+    # Create first cube at origin
+    cube1 = create_primitive("cube", size=1.0)
+
+    # Create second cube shifted away so they don't overlap
+    cube2 = create_primitive("cube", size=1.0)
+
+    result = boolean_union(cube1, cube2)
+
+    assert len(result.vertices) > 0
+    assert len(result.vertices) > 0
+
+
+# --------------------------------------------------------------------- #
+# Planar cut (relocated from test_mesh_cutting.py)
+# --------------------------------------------------------------------- #
+
 def test_cut_mesh_below():
     """Test cutting when mesh is entirely below plane (all vertices at z < cut_z)."""
-    from src.mesh_ops import create_primitive, cut_mesh_at_z
+    from src.mesh_boolean import cut_mesh_at_z
+    from src.primitives import create_primitive
 
     # Cube size=1 goes from z=[0,1]. Cut at z=5 means entire cube is below.
     cube = create_primitive("cube", size=1.0)
@@ -18,7 +86,8 @@ def test_cut_mesh_below():
 
 def test_cut_mesh_above():
     """Test cutting when mesh is entirely above plane (all vertices at z > cut_z)."""
-    from src.mesh_ops import create_primitive, cut_mesh_at_z
+    from src.mesh_boolean import cut_mesh_at_z
+    from src.primitives import create_primitive
 
     # Cube size=1 goes from z=[0,1]. Cut at z=-5 means entire cube is above.
     cube = create_primitive("cube", size=1.0)
@@ -31,7 +100,8 @@ def test_cut_mesh_above():
 
 def test_cut_mesh_intersecting():
     """Test cutting when mesh intersects plane."""
-    from src.mesh_ops import create_primitive, cut_mesh_at_z
+    from src.mesh_boolean import cut_mesh_at_z
+    from src.primitives import create_primitive
 
     # Cube size=2 goes from z=[0,2]. Cut at z=1 splits it in half.
     cube = create_primitive("cube", size=2.0)
@@ -53,7 +123,7 @@ def test_cut_mesh_empty():
     """Test cutting with empty mesh."""
     import open3d as o3d
 
-    from src.mesh_ops import cut_mesh_at_z
+    from src.mesh_boolean import cut_mesh_at_z
 
     mesh = o3d.geometry.TriangleMesh()
 
@@ -90,7 +160,8 @@ def test_cut_torus_caps_annulus_without_filling_hole():
     """
     import open3d as o3d
 
-    from src.mesh_ops import cut_mesh_at_z, mesh_health
+    from src.mesh_boolean import cut_mesh_at_z
+    from src.mesh_repair import mesh_health
 
     R, r = 20.0, 8.0
     verts, tris = _torus(R, r)
@@ -125,7 +196,9 @@ def test_cut_washer_has_no_sliver_faces():
     """
     from pathlib import Path
 
-    from src.mesh_ops import cut_mesh_at_z, load_mesh, mesh_health
+    from src.mesh_boolean import cut_mesh_at_z
+    from src.mesh_io import load_mesh
+    from src.mesh_repair import mesh_health
 
     mesh = load_mesh(str(Path(__file__).parent / "fixtures" / "washer.stl"))
     total = mesh_health(mesh).volume

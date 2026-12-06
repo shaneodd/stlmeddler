@@ -1,37 +1,30 @@
 """
 MeshViewer widget for displaying Open3D meshes in a Qt OpenGL canvas.
 
-The viewer is a thin Qt/OpenGL facade over :class:`src.gui.scene.SceneModel`,
-which owns the list of independent objects, their per-object transforms and
-colours. All object-management and transform logic lives in ``SceneModel`` so it
-can be tested without a display
-this class only renders and handles input.
+The viewer is a thin Qt/OpenGL view over :class:`src.gui.scene.SceneModel`,
+which is the sanctioned model interface for reads *and* mutations. The viewer
+subscribes to scene changes at construction and follows: STRUCTURE re-frames
+and repaints, POSE repaints, ACTIVE emits ``active_changed`` and repaints.
+Its own interface is view-level behaviour only — interaction modes (face-pick,
+measure), camera/fit policy, cut-plane preview, and its three Qt signals.
 """
 
 from __future__ import annotations
 
 import math
 import time
-from collections.abc import Sequence
-from typing import TYPE_CHECKING
 
 import numpy as np
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QLabel, QOpenGLWidget
 
-from .picking import screen_to_world_ray
-from .scene import SceneModel, model_matrix
-
-if TYPE_CHECKING:  # static-analysis-only imports
-    import open3d as o3d
-
-    from .scene import SceneObject
-
-    type TriangleMesh = "o3d.geometry.TriangleMesh"
+from .camera import CameraState, clamp_zoom, plate_metrics
+from .picking import Measurement, screen_to_world_ray, snap_to_vertex
+from .scene import SceneChange, SceneModel
 
 
 class MeshViewer(QOpenGLWidget):
-    """Multi-object OpenGL mesh viewer (Qt facade over :class:`SceneModel`)."""
+    """Multi-object OpenGL mesh viewer (Qt view over :class:`SceneModel`)."""
 
     # Emitted with the new active index whenever selection changes (-1 = none).
     active_changed = pyqtSignal(int)
@@ -43,13 +36,14 @@ class MeshViewer(QOpenGLWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.scene = SceneModel()
-        # Camera parameters (simple orbit view)
-        self.zoom = 1.0
-        self.camera_rot_x = 0.0
-        self.camera_rot_y = 0.0
-        self.camera_rot_z = 0.0
-        # World-space point the camera orbits around and looks at.
-        self.camera_center = np.zeros(3, dtype=float)
+        # Follow the model: it says *what kind* changed; this view alone decides
+        # what that means visually. (STRUCTURE's fan-out reaches all three.)
+        self.scene.on_structure(self._on_scene_structure)
+        self.scene.on_pose(lambda _change: self.update())
+        self.scene.on_active(self._on_scene_active)
+        # Camera state (zoom / orbit rotation / pivot); all view maths derives
+        # from it via src.gui.camera.CameraState.
+        self.camera = CameraState()
         # Build-plate grid metrics, rescaled to the scene on every fit.
         self._plate_half = 10.0
         self._plate_step = 1.0
@@ -86,119 +80,15 @@ class MeshViewer(QOpenGLWidget):
         self._help_label.hide()
 
     # ------------------------------------------------------------------ #
-    # Object management (delegates to SceneModel, emits signals + repaints)
+    # Scene subscription (the model says what changed; the view follows)
     # ------------------------------------------------------------------ #
-    def add_object(
-        self, mesh: TriangleMesh, name: str | None = None, auto_align: bool = True
-    ) -> int:
-        idx = self.scene.add_object(mesh, name=name, auto_align=auto_align)
+    def _on_scene_structure(self, _change: SceneChange) -> None:
         self._fit_view()
+        self.update()
+
+    def _on_scene_active(self, _change: SceneChange) -> None:
         self.active_changed.emit(self.scene.active_index)
         self.update()
-        return idx
-
-    def remove_object(self, index: int) -> None:
-        self.scene.remove_object(index)
-        self._fit_view()
-        self.active_changed.emit(self.scene.active_index)
-        self.update()
-
-    def remove_by_name(self, name: str) -> bool:
-        ok = self.scene.remove_by_name(name)
-        if ok:
-            self._fit_view()
-            self.active_changed.emit(self.scene.active_index)
-            self.update()
-        return ok
-
-    def get_objects(self) -> list[SceneObject]:
-        return self.scene.get_objects()
-
-    def get_index(self, name: str) -> int:
-        return self.scene.get_index(name)
-
-    @property
-    def active_index(self) -> int:
-        return self.scene.active_index
-
-    def set_active(self, index: int) -> None:
-        before = self.scene.active_index
-        self.scene.set_active(index)
-        if self.scene.active_index != before:
-            self._fit_view()
-            self.active_changed.emit(self.scene.active_index)
-            self.update()
-
-    # ------------------------------------------------------------------ #
-    # Per-object transforms (delegate + repaint)
-    # ------------------------------------------------------------------ #
-    def apply_transform(self, matrix: np.ndarray, index: int | None = None) -> None:
-        self.scene.apply_transform(matrix, index)
-        self.update()
-
-    def translate(self, vec: Sequence[float], index: int | None = None) -> None:
-        self.scene.translate(vec, index)
-        self.update()
-
-    def rotate(self, axis: Sequence[float], angle_rad: float, index: int | None = None) -> None:
-        self.scene.rotate(axis, angle_rad, index)
-        self.update()
-
-    def set_rotation(
-        self,
-        rx: float | None = None,
-        ry: float | None = None,
-        rz: float | None = None,
-        index: int | None = None,
-    ) -> None:
-        self.scene.set_rotation(rx, ry, rz, index)
-        self.update()
-
-    def set_translation(
-        self,
-        tx: float | None = None,
-        ty: float | None = None,
-        tz: float | None = None,
-        index: int | None = None,
-    ) -> None:
-        self.scene.set_translation(tx, ty, tz, index)
-        self.update()
-
-    def set_scale(
-        self,
-        sx: float | None = None,
-        sy: float | None = None,
-        sz: float | None = None,
-        index: int | None = None,
-    ) -> None:
-        self.scene.set_scale(sx, sy, sz, index)
-        self.update()
-
-    def get_dimensions(self, index: int | None = None) -> tuple[float, float, float]:
-        return self.scene.get_dimensions(index)
-
-    def set_dimensions(
-        self,
-        width: float | None = None,
-        depth: float | None = None,
-        height: float | None = None,
-        index: int | None = None,
-    ) -> bool:
-        ok = self.scene.set_dimensions(width, depth, height, index)
-        self.update()
-        return ok
-
-    def get_transform(self, index: int | None = None) -> dict[str, float]:
-        return self.scene.get_transform(index)
-
-    def center_active_on_plate(self) -> bool:
-        """Centre the active object over the plate origin, resting on Z=0."""
-        if not self.scene.center_active_on_plate():
-            return False
-        self._fit_view()
-        self.active_changed.emit(self.scene.active_index)  # refresh transform UI
-        self.update()
-        return True
 
     # ------------------------------------------------------------------ #
     # Face-pick mode: the next clicked face is laid flat on the build plate
@@ -240,13 +130,11 @@ class MeshViewer(QOpenGLWidget):
             return False  # stay armed until a real face is clicked
         idx, tri = hit
         if idx != self.scene.active_index:
-            self.set_active(idx)
+            self.scene.set_active(idx)
         if not self.scene.align_face_to_plate(tri, index=idx, view_dir=tuple(ray[1])):
             self.scene.align_active_to_plate(idx)
+        # The POSE (and maybe ACTIVE) notification repaints and refreshes the UI.
         self._exit_face_pick_mode()
-        self._fit_view()
-        self.active_changed.emit(self.scene.active_index)  # refresh transform UI
-        self.update()
         return True
 
     # ------------------------------------------------------------------ #
@@ -273,6 +161,13 @@ class MeshViewer(QOpenGLWidget):
     def measure_mode(self) -> bool:
         return self._measure_mode
 
+    @property
+    def measurement(self) -> Measurement | None:
+        """The completed reading once both endpoints are clicked, else ``None``."""
+        if self._measure_a is None or self._measure_b is None:
+            return None
+        return Measurement(self._measure_a, self._measure_b)
+
     def _exit_measure_mode(self) -> None:
         if self._measure_mode:
             self._measure_mode = False
@@ -285,24 +180,6 @@ class MeshViewer(QOpenGLWidget):
             self.measure_done.emit()
             self.update()
 
-    @staticmethod
-    def _world_per_pixel(cam_dist: float, viewport_height: int) -> float:
-        """World units per screen pixel at the orbit pivot depth (45-degree fov)."""
-        if viewport_height <= 0:
-            return 0.0
-        return 2.0 * math.tan(math.radians(45.0) / 2.0) * cam_dist / viewport_height
-
-    @staticmethod
-    def _snap_to_vertex(
-        hit: np.ndarray, tri_verts: np.ndarray, threshold: float
-    ) -> np.ndarray:
-        """Snap a hit point to the nearest triangle corner within ``threshold``."""
-        distances = np.linalg.norm(tri_verts - hit, axis=1)
-        nearest = int(np.argmin(distances))
-        if threshold > 0.0 and distances[nearest] <= threshold:
-            return np.asarray(tri_verts[nearest], dtype=float)
-        return np.asarray(hit, dtype=float)
-
     def _pick_point(self, x_px: int, y_px: int) -> np.ndarray | None:
         """World point under the cursor, snapped to a nearby mesh vertex."""
         ray = self._ray_at(x_px, y_px)
@@ -312,12 +189,11 @@ class MeshViewer(QOpenGLWidget):
         if hit is None:
             return None
         obj_index, tri_row, point = hit
-        tri_idx = self.scene.objects[obj_index]["tris"][tri_row]
+        tri_idx = self.scene.objects[obj_index].tris[tri_row]
         world = self.scene.transformed_vertices(obj_index)
         tri_verts = world[tri_idx]
-        dist = 3.0 * self.zoom
-        threshold = 10.0 * self._world_per_pixel(dist, self.height())
-        return self._snap_to_vertex(point, tri_verts, threshold)
+        threshold = 10.0 * self.camera.world_per_pixel(self.height())
+        return snap_to_vertex(point, tri_verts, threshold)
 
     def _measure_click(self, x_px: int, y_px: int) -> None:
         """Handle a click while measuring: set A, then B, then restart."""
@@ -339,9 +215,10 @@ class MeshViewer(QOpenGLWidget):
         self.update()
 
     def _measure_distance_text(self) -> str:
-        if self._measure_a is None or self._measure_b is None:
+        measurement = self.measurement
+        if measurement is None:
             return ""
-        return f"{float(np.linalg.norm(self._measure_b - self._measure_a)):.2f}"
+        return f"{measurement.distance:.2f}"
 
     def _update_measure_hover(self, x_px: int, y_px: int) -> None:
         """Live second endpoint while dragging the measure after the first click."""
@@ -367,51 +244,6 @@ class MeshViewer(QOpenGLWidget):
         self._help_label.setText(text)
         self._reposition_help_label()
 
-    def cut_active_at_z(self, z_height: float) -> list[str]:
-        added = self.scene.cut_active_at_z(z_height)
-        self._fit_view()
-        self.active_changed.emit(self.scene.active_index)
-        self.update()
-        return added
-
-    def boolean_active_with(self, other_index: int, kind: str) -> str | None:
-        name = self.scene.boolean_active_with(other_index, kind)
-        if name is not None:
-            self._fit_view()
-            self.active_changed.emit(self.scene.active_index)
-            self.update()
-        return name
-
-    def refresh_after_model_change(self) -> None:
-        """Re-frame and repaint after ``self.scene`` was mutated elsewhere
-        (e.g. by a background thread inside :func:`src.gui.busy.run_busy`)."""
-        self._fit_view()
-        self.active_changed.emit(self.scene.active_index)
-        self.update()
-
-    # ------------------------------------------------------------------ #
-    # Geometry helpers for export / framing
-    # ------------------------------------------------------------------ #
-    def transformed_vertices(self, index: int) -> np.ndarray:
-        return self.scene.transformed_vertices(index)
-
-    def merged_mesh(self) -> TriangleMesh:
-        return self.scene.merged_mesh()
-
-    # ------------------------------------------------------------------ #
-    # Project persistence (delegates to SceneModel; load refreshes the view)
-    # ------------------------------------------------------------------ #
-    def save_project(self, path: str) -> None:
-        """Save the whole multi-object scene to a ``.stlproj`` bundle."""
-        self.scene.save_project(path)
-
-    def load_project(self, path: str) -> None:
-        """Replace the scene with objects loaded from a ``.stlproj`` bundle."""
-        self.scene = SceneModel.load_project(path)
-        self._fit_view()
-        self.active_changed.emit(self.scene.active_index)
-        self.update()
-
     def _fit_view(self) -> None:
         """Frame the active object (or the whole scene) centred in the viewport."""
         all_pts = [self.scene.transformed_vertices(i) for i in range(len(self.scene.objects))]
@@ -424,31 +256,17 @@ class MeshViewer(QOpenGLWidget):
             verts = np.vstack(filled) if filled else np.empty((0, 3))
         # The plate should cover every object so relative scale reads correctly.
         world_extent = max((float(np.abs(p).max()) for p in all_pts if len(p)), default=0.0)
-        self._plate_half, self._plate_step = self._plate_metrics(world_extent)
+        self._plate_half, self._plate_step = plate_metrics(world_extent)
         if verts.size == 0:
-            self.camera_center = np.zeros(3, dtype=float)
+            self.camera.center = np.zeros(3, dtype=float)
             return
         bmin = verts.min(axis=0)
         bmax = verts.max(axis=0)
         center = (bmin + bmax) / 2.0
         # Bounding-sphere radius from the box centre so corners stay on screen.
         radius = max(float(np.linalg.norm(bmax - bmin)) / 2.0, 0.1)
-        self.camera_center = center.astype(float)
-        self.zoom = (self._fit_distance(radius) / 3.0)
-
-    @staticmethod
-    def _plate_metrics(world_extent: float) -> tuple[float, float]:
-        """Grid (half-size, step) sized to cover the scene with round units."""
-        if world_extent <= 0.0 or not math.isfinite(world_extent):
-            return 10.0, 1.0
-        raw = world_extent * 1.35
-        step_raw = max(raw / 10.0, 1e-9)
-        mag = 10.0 ** math.floor(math.log10(step_raw))
-        frac = step_raw / mag
-        nice = 1.0 if frac < 1.5 else 2.0 if frac < 3.0 else 5.0 if frac < 7.0 else 10.0
-        step = nice * mag
-        half = math.ceil(raw / step) * step
-        return half, step
+        self.camera.center = center.astype(float)
+        self.camera.zoom = (self._fit_distance(radius) / 3.0)
 
     def _fit_distance(self, radius: float) -> float:
         """Camera distance at which a sphere of ``radius`` fits the viewport."""
@@ -522,26 +340,23 @@ class MeshViewer(QOpenGLWidget):
                 glNormalPointer,
                 glPopMatrix,
                 glPushMatrix,
-                glRotatef,
-                glTranslatef,
                 glVertex3f,
                 glVertexPointer,
             )
         except ImportError as e:
             raise RuntimeError("PyOpenGL is required for rendering") from e
-        import math
         self._gl = {
             "glClear": glClear, "glMatrixMode": glMatrixMode,
             "GL_COLOR_BUFFER_BIT": GL_COLOR_BUFFER_BIT, "GL_DEPTH_BUFFER_BIT": GL_DEPTH_BUFFER_BIT,
-            "glLoadIdentity": glLoadIdentity, "glTranslatef": glTranslatef,
-            "glRotatef": glRotatef, "glBegin": glBegin, "GL_TRIANGLES": GL_TRIANGLES,
+            "glLoadIdentity": glLoadIdentity,
+            "glBegin": glBegin, "GL_TRIANGLES": GL_TRIANGLES,
             "GL_LINES": GL_LINES, "glVertex3f": glVertex3f, "glEnd": glEnd,
             "glPushMatrix": glPushMatrix, "glPopMatrix": glPopMatrix,
             "glEnable": glEnable, "GL_DEPTH_TEST": GL_DEPTH_TEST,
             "GL_CULL_FACE": GL_CULL_FACE, "glDisable": glDisable,
             "glClearColor": glClearColor, "glColor3f": glColor3f,
             "GL_PROJECTION": GL_PROJECTION, "GL_MODELVIEW": GL_MODELVIEW,
-            "glFrustum": glFrustum, "glMultMatrixf": glMultMatrixf, "math": math,
+            "glFrustum": glFrustum, "glMultMatrixf": glMultMatrixf,
             "GL_LIGHTING": GL_LIGHTING, "GL_LIGHT0": GL_LIGHT0, "GL_LIGHT1": GL_LIGHT1,
             "GL_NORMALIZE": GL_NORMALIZE, "GL_POSITION": GL_POSITION,
             "glLightfv": glLightfv,
@@ -575,27 +390,13 @@ class MeshViewer(QOpenGLWidget):
         glMaterialfv(GL_FRONT_AND_BACK, GL_SHININESS, 24.0)
         self._setup_projection(self.width(), self.height())
 
-    def _frustum(self, w: int, h: int) -> tuple[float, float, float, float, float, float]:
-        """Camera frustum bounds (left,right,bottom,top,near,far).
-
-        Single source of truth shared by :meth:`_setup_projection` (rendering) and
-        click-to-select ray casting, so picking always matches what is drawn.
-        Near/far follow the current camera distance so framing never clips.
-        """
-        aspect = w / max(h, 1)
-        fov = 45.0
-        dist = 3.0 * self.zoom
-        near = max(0.001, dist * 0.01)
-        far = dist * 50.0 + 100.0
-        # Half-height of the frustum at the near plane: near * tan(fov / 2).
-        fovy = math.tan(math.radians(fov) / 2.0) * near
-        return (-fovy * aspect, fovy * aspect, -fovy, fovy, near, far)
-
     def _setup_projection(self, w: int, h: int) -> None:
         g = self._gl
         g["glMatrixMode"](g["GL_PROJECTION"])
         g["glLoadIdentity"]()
-        left, right, bottom, top, near, far = self._frustum(w, h)
+        # Frustum bounds derive from the shared camera state (single source of
+        # truth with picking rays); near/far follow the orbit distance.
+        left, right, bottom, top, near, far = self.camera.frustum(w, h)
         g["glFrustum"](left, right, bottom, top, near, far)
 
     def resizeGL(self, w: int, h: int) -> None:
@@ -611,35 +412,6 @@ class MeshViewer(QOpenGLWidget):
         if self._help_label.isVisible():
             self._reposition_help_label()
 
-    @staticmethod
-    def _render_cache(obj: SceneObject) -> tuple[np.ndarray, np.ndarray]:
-        """Per-object ``(positions, normals)`` float32 arrays for vertex-array draws.
-
-        Triangles are expanded once (face normals duplicated to their three
-        vertices for flat shading) and cached on the object, so a mesh with
-        hundreds of thousands of facets costs a single ``glDrawArrays`` per
-        frame instead of millions of immediate-mode calls.
-        """
-        cached = obj.get("render_arrays")
-        n_tris = len(obj["tris"])
-        if cached is not None and len(cached[0]) == 3 * n_tris:
-            return cached
-        tris = obj["tris"]
-        v0 = obj["verts"][tris[:, 0]]
-        v1 = obj["verts"][tris[:, 1]]
-        v2 = obj["verts"][tris[:, 2]]
-        normals = np.cross(v1 - v0, v2 - v0)
-        lengths = np.linalg.norm(normals, axis=1, keepdims=True)
-        lengths[lengths == 0.0] = 1.0
-        normals = normals / lengths
-        positions = np.ascontiguousarray(
-            np.concatenate([v0[:, None], v1[:, None], v2[:, None]], axis=1).reshape(-1, 3),
-            dtype=np.float32,
-        )
-        normals = np.ascontiguousarray(np.repeat(normals, 3, axis=0), dtype=np.float32)
-        obj["render_arrays"] = (positions, normals)
-        return obj["render_arrays"]
-
     def paintGL(self) -> None:
         g = getattr(self, "_gl", None)
         if g is None:
@@ -654,31 +426,28 @@ class MeshViewer(QOpenGLWidget):
         # a head key light plus a fill from the upper-left for shape cues.
         g["glLightfv"](g["GL_LIGHT0"], g["GL_POSITION"], (0.0, 0.0, 1.0, 0.0))
         g["glLightfv"](g["GL_LIGHT1"], g["GL_POSITION"], (-0.5, 0.6, 0.4, 0.0))
-        g["glTranslatef"](0.0, 0.0, -3.0 * self.zoom)
-        g["glRotatef"](self.camera_rot_x, 1.0, 0.0, 0.0)
-        g["glRotatef"](self.camera_rot_y, 0.0, 1.0, 0.0)
-        g["glRotatef"](self.camera_rot_z, 0.0, 0.0, 1.0)
-        # Move the orbit pivot to the eye-space origin so it stays screen-centred.
-        cx, cy, cz = self.camera_center
-        g["glTranslatef"](-cx, -cy, -cz)
+        # One modelview from the shared camera state — the same matrix picking
+        # inverts for ray casting, so rays match the drawn image by construction.
+        m = self.camera.modelview()
+        g["glMultMatrixf"](np.asarray(m, dtype=np.float64).flatten(order="F").tolist())
 
         g["glEnableClientState"](g["GL_VERTEX_ARRAY"])
         g["glEnableClientState"](g["GL_NORMAL_ARRAY"])
         no_emission = (0.0, 0.0, 0.0, 1.0)
         glow = (0.12, 0.12, 0.12, 1.0)
         for i, obj in enumerate(self.scene.objects):
-            if obj["tris"].size == 0 or obj["verts"].size == 0:
+            if obj.tris.size == 0 or obj.verts.size == 0:
                 continue
-            M = obj.get("matrix_override", model_matrix(obj))
+            M = obj.model_matrix()
             g["glPushMatrix"]()
             # glMultMatrixf expects column-major order.
             g["glMultMatrixf"](np.asarray(M, dtype=np.float32).flatten(order="F").tolist())
-            r, gr, b = obj["color"]
+            r, gr, b = obj.color
             # Highlight the active object with a subtle emission glow (hue preserved).
             g["glMaterialfv"](g["GL_FRONT_AND_BACK"], g["GL_EMISSION"],
                               glow if i == self.scene.active_index else no_emission)
             g["glColor3f"](r, gr, b)
-            positions, normals = self._render_cache(obj)
+            positions, normals = obj.render_arrays()
             g["glVertexPointer"](3, g["GL_FLOAT"], 0, positions)
             g["glNormalPointer"](g["GL_FLOAT"], 0, normals)
             g["glDrawArrays"](g["GL_TRIANGLES"], 0, len(positions))
@@ -716,7 +485,7 @@ class MeshViewer(QOpenGLWidget):
                 glEnd,
                 glVertex3f,
             )
-            marker = 8.0 * self._world_per_pixel(3.0 * self.zoom, self.height())
+            marker = 8.0 * self.camera.world_per_pixel(self.height())
             glDisable(GL_DEPTH_TEST)  # measurement stays visible through the model
             glEnable(GL_LINES)
             if b is not None:
@@ -752,11 +521,11 @@ class MeshViewer(QOpenGLWidget):
         if not (0 <= obj_index < len(self.scene.objects)):
             return
         obj = self.scene.objects[obj_index]
-        if not (0 <= tri_row < len(obj["tris"])):
+        if not (0 <= tri_row < len(obj.tris)):
             return
         g = self._gl
         world = self.scene.transformed_vertices(obj_index)
-        tri = world[obj["tris"][tri_row]]
+        tri = world[obj.tris[tri_row]]
         try:
             from OpenGL.GL import (
                 GL_BLEND,
@@ -908,14 +677,7 @@ class MeshViewer(QOpenGLWidget):
         w, h = self.width(), self.height()
         if w <= 0 or h <= 0:
             return None
-        left, right, bottom, top, near, far = self._frustum(w, h)
-        return screen_to_world_ray(
-            width=w, height=h, x_px=x_px, y_px=y_px, zoom=self.zoom,
-            rot_x_deg=self.camera_rot_x, rot_y_deg=self.camera_rot_y,
-            rot_z_deg=self.camera_rot_z, center=self.camera_center,
-            left=left, right=right, bottom=bottom,
-            top=top, near=near, far=far,
-        )
+        return screen_to_world_ray(self.camera, w, h, x_px, y_px)
 
     def _pick_at(self, x_px: int, y_px: int) -> None:
         ray = self._ray_at(x_px, y_px)
@@ -925,15 +687,15 @@ class MeshViewer(QOpenGLWidget):
         if idx_tri is None:
             return
         idx, _tri = idx_tri
-        if idx != self.active_index:
-            self.set_active(idx)
+        if idx != self.scene.active_index:
+            self.scene.set_active(idx)  # ACTIVE notification emits + repaints
 
     def mouseMoveEvent(self, event) -> None:
         if self.last_pos is not None:
             dx = event.x() - self.last_pos.x()
             dy = event.y() - self.last_pos.y()
-            self.camera_rot_x += dy * 0.5
-            self.camera_rot_y += dx * 0.5
+            self.camera.rot_x += dy * 0.5
+            self.camera.rot_y += dx * 0.5
             self.last_pos = event.pos()
             self.update()
             return
@@ -976,8 +738,8 @@ class MeshViewer(QOpenGLWidget):
     def wheelEvent(self, event) -> None:
         delta = event.angleDelta().y() / 120
         if delta > 0:
-            self.zoom *= 1.2 ** delta
+            self.camera.zoom *= 1.2 ** delta
         elif delta < 0:
-            self.zoom /= 1.2 ** (-delta)
-        self.zoom = max(0.001, min(1000.0, self.zoom))
+            self.camera.zoom /= 1.2 ** (-delta)
+        self.camera.zoom = clamp_zoom(self.camera.zoom)
         self.update()

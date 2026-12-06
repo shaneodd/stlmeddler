@@ -2,9 +2,10 @@
 MainWindow definition for the STL/OBJ Processing Tool desktop GUI.
 
 Uses PyQt5 and embeds a :class:`MeshViewer` widget for 3-D visualisation. The
-viewer owns the authoritative list of loaded objects; this window is a thin
-controller that mirrors the object list, edits the active object's transform via
-spin boxes, and drives operations (open, primitives, boolean, cut, export).
+:class:`~src.gui.scene.SceneModel` behind the viewer is the sanctioned model
+interface: this window reads and mutates ``viewer.scene`` directly and keeps
+its object list, selection highlight and transform spin boxes in sync by
+subscribing to scene changes — it never refreshes them by hand.
 """
 
 from pathlib import Path
@@ -13,7 +14,6 @@ import numpy as np
 from PyQt5.QtWidgets import (
     QAction,
     QCheckBox,
-    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QGridLayout,
@@ -28,6 +28,8 @@ from PyQt5.QtWidgets import (
 )
 
 from .busy import run_busy
+from .errors import report_errors, require_active_object, require_objects
+from .scene import SceneModel
 from .viewer import MeshViewer
 
 
@@ -128,8 +130,14 @@ class MainWindow(QMainWindow):
         for spin in (self.spin_w, self.spin_d, self.spin_h):
             spin.valueChanged.connect(lambda _v, s=spin: self._on_dimension_edited(s))
 
-        # Viewer selection changes -> reflect in list + UI.
-        self.viewer.active_changed.connect(self._on_viewer_active_changed)
+        # Mirror the scene: every list/selection/spin refresh flows from a
+        # scene notification — no manual refresh calls at any mutation site.
+        # (STRUCTURE's fan-out reaches all three hooks, so structural changes
+        # rebuild rows *and* sync selection *and* reload the transform UI.)
+        scene = self.viewer.scene
+        scene.on_structure(self._on_scene_structure)
+        scene.on_pose(self._on_scene_pose)
+        scene.on_active(self._on_scene_active)
         self.viewer.face_pick_done.connect(lambda: self.statusBar().clearMessage())
         self.viewer.measure_done.connect(lambda: self.statusBar().clearMessage())
 
@@ -239,24 +247,40 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     # Object list <-> viewer sync
     # ------------------------------------------------------------------ #
-    def _refresh_object_list(self, select_name=None):
-        """Rebuild the QListWidget from the viewer's objects."""
+    # ------------------------------------------------------------------ #
+    # Scene subscription (list + selection + transform UI are model mirrors)
+    # ------------------------------------------------------------------ #
+    def _on_scene_structure(self, change) -> None:
+        """Rebuild list rows; select the new/renamed part when hinted."""
+        scene = self.viewer.scene
+        row = scene.active_index
+        if change.name_hint is not None:
+            hint_row = scene.get_index(change.name_hint)
+            if hint_row >= 0:
+                row = hint_row
         self._syncing = True
         self.object_list.clear()
-        for obj in self.viewer.get_objects():
-            self.object_list.addItem(obj["name"])
-        if select_name is not None:
-            idx = self.viewer.get_index(select_name)
-            if idx >= 0:
-                self.object_list.setCurrentRow(idx)
+        for obj in scene.get_objects():
+            self.object_list.addItem(obj.name)
+        if 0 <= row < self.object_list.count():
+            self.object_list.setCurrentRow(row)
         self._syncing = False
         self._update_delete_button_state()
 
-    def _on_viewer_active_changed(self, index):
+    def _on_scene_pose(self, _change) -> None:
+        # Guarded like the list sync: a spin-box edit writes the model, and the
+        # resulting POSE event must not echo back into the spins mid-edit.
+        if self._syncing:
+            return
+        self._load_active_transform_into_ui()
+
+    def _on_scene_active(self, _change) -> None:
         if self._syncing:
             return
         self._syncing = True
-        row = index if 0 <= index < self.object_list.count() else -1
+        row = self.viewer.scene.active_index
+        if not 0 <= row < self.object_list.count():
+            row = -1
         self.object_list.setCurrentRow(row)
         self._syncing = False
         self._update_delete_button_state()
@@ -266,7 +290,7 @@ class MainWindow(QMainWindow):
         if self._syncing:
             return
         row = self.object_list.currentRow()
-        self.viewer.set_active(row)
+        self.viewer.scene.set_active(row)  # ACTIVE notification syncs everything
         self._update_delete_button_state()
 
     def _update_delete_button_state(self) -> None:
@@ -276,31 +300,37 @@ class MainWindow(QMainWindow):
     # Transform UI <-> active object
     # ------------------------------------------------------------------ #
     def _load_active_transform_into_ui(self) -> None:
-        t = self.viewer.get_transform()
-        w, d, h = self.viewer.get_dimensions()
+        t = self.viewer.scene.get_transform()
+        w, d, h = self.viewer.scene.get_dimensions()
         self._syncing = True
-        for spin, key in ((self.spin_x, "rot_x"), (self.spin_y, "rot_y"),
-                          (self.spin_z, "rot_z"), (self.spin_tx, "trans_x"),
-                          (self.spin_ty, "trans_y"), (self.spin_tz, "trans_z")):
-            spin.setValue(t[key])
+        for spin, val in ((self.spin_x, t.rot_x), (self.spin_y, t.rot_y),
+                          (self.spin_z, t.rot_z), (self.spin_tx, t.trans_x),
+                          (self.spin_ty, t.trans_y), (self.spin_tz, t.trans_z)):
+            spin.setValue(val)
         for spin, val in ((self.spin_w, w), (self.spin_d, d), (self.spin_h, h)):
             spin.setValue(val)
         self._syncing = False
 
     def _on_transform_edited(self) -> None:
-        if self._syncing or self.viewer.active_index < 0:
+        if self._syncing or self.viewer.scene.active_index < 0:
             return
-        self.viewer.set_rotation(
-            rx=self.spin_x.value(), ry=self.spin_y.value(), rz=self.spin_z.value()
-        )
-        self.viewer.set_translation(
-            tx=self.spin_tx.value(), ty=self.spin_ty.value(), tz=self.spin_tz.value()
-        )
+        # Write the model under the guard so the POSE notifications do not echo
+        # back into the spins while both calls are in flight.
+        self._syncing = True
+        try:
+            self.viewer.scene.set_rotation(
+                rx=self.spin_x.value(), ry=self.spin_y.value(), rz=self.spin_z.value()
+            )
+            self.viewer.scene.set_translation(
+                tx=self.spin_tx.value(), ty=self.spin_ty.value(), tz=self.spin_tz.value()
+            )
+        finally:
+            self._syncing = False
 
     def _on_dimension_edited(self, changed) -> None:
-        if self._syncing or self.viewer.active_index < 0:
+        if self._syncing or self.viewer.scene.active_index < 0:
             return
-        w, d, h = self.viewer.get_dimensions()
+        w, d, h = self.viewer.scene.get_dimensions()
         if self.lock_ratio_check.isChecked():
             current = {id(self.spin_w): w, id(self.spin_d): d, id(self.spin_h): h}[id(changed)]
             if current > 0.0:
@@ -308,12 +338,16 @@ class MainWindow(QMainWindow):
                 w, d, h = w * ratio, d * ratio, h * ratio
         else:
             w, d, h = self.spin_w.value(), self.spin_d.value(), self.spin_h.value()
-        self.viewer.set_dimensions(width=w, depth=d, height=h)
+        self._syncing = True
+        try:
+            self.viewer.scene.set_dimensions(width=w, depth=d, height=h)
+        finally:
+            self._syncing = False
         self._resync_dimension_spins()
 
     def _resync_dimension_spins(self) -> None:
         """Snap the W/D/H boxes back to the object's true dimensions after an edit."""
-        w, d, h = self.viewer.get_dimensions()
+        w, d, h = self.viewer.scene.get_dimensions()
         self._syncing = True
         self.spin_w.setValue(w)
         self.spin_d.setValue(d)
@@ -321,8 +355,7 @@ class MainWindow(QMainWindow):
         self._syncing = False
 
     def align_face_to_plate(self) -> None:
-        if not self.viewer.get_objects():
-            QMessageBox.warning(self, "Warning", "Load an object first.")
+        if not require_objects(self.viewer.scene, self):
             return
         self.statusBar().showMessage(
             "Click a face to lay on the build plate (Esc to cancel)", 8000
@@ -330,8 +363,7 @@ class MainWindow(QMainWindow):
         self.viewer.start_face_pick_mode()
 
     def measure_distance(self) -> None:
-        if not self.viewer.get_objects():
-            QMessageBox.warning(self, "Warning", "Load an object first.")
+        if not require_objects(self.viewer.scene, self):
             return
         self.statusBar().showMessage(
             "Measure mode: click two points on the model (Esc to cancel)", 8000
@@ -339,58 +371,35 @@ class MainWindow(QMainWindow):
         self.viewer.start_measure_mode()
 
     def center_on_plate(self) -> None:
-        if self.viewer.active_index < 0:
-            QMessageBox.warning(self, "Warning", "Select an object first.")
+        if require_active_object(self.viewer.scene, self) is None:
             return
-        self.viewer.center_active_on_plate()
+        self.viewer.scene.center_active_on_plate()
 
+    @report_errors("Health check failed")
     def check_mesh_health(self) -> None:
-        if self.viewer.active_index < 0:
-            QMessageBox.warning(self, "Warning", "Select an object first.")
+        index = require_active_object(self.viewer.scene, self)
+        if index is None:
             return
-        from types import SimpleNamespace
+        from src.mesh_repair import mesh_health
 
-        from src.mesh_ops import mesh_health
-
-        obj = self.viewer.get_objects()[self.viewer.active_index]
-        try:
-            report = run_busy(
-                self,
-                "Checking mesh health\u2026",
-                lambda: mesh_health(
-                    SimpleNamespace(vertices=obj["verts"], triangles=obj["tris"])
-                ),
-            )
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Health check failed: {e}")
-            return
-        checks = [
-            ("Watertight", report.watertight),
-            ("Edge-manifold", report.edge_manifold),
-            ("Vertex-manifold", report.vertex_manifold),
-            ("No self-intersections", not report.self_intersecting),
-            ("Consistent winding", report.winding_consistent),
-            ("No degenerate faces", report.degenerate_faces == 0),
-            ("No duplicate faces", report.duplicate_faces == 0),
-            ("Positive volume", report.volume > 0.0),
-        ]
-        lines = []
-        for label, ok in checks:
-            if label == "No self-intersections" and not report.self_intersection_checked:
-                lines.append(f"SKIP   {label} (mesh too large)")
-            else:
-                lines.append(f"{'OK    ' if ok else 'PROBLEM'} {label}")
-        body = "\n".join(lines)
-        body += f"\n\nSigned volume: {report.volume:.3f}   Pieces: {report.components}"
+        obj = self.viewer.scene.get_objects()[index]
+        work = obj.local_mesh()  # snapshot on the GUI thread for the worker
+        report = run_busy(self, "Checking mesh health\u2026", lambda: mesh_health(work))
+        # The report is the whole verdict: problems render the detail, ok decides
+        # the dialog. Self-intersection SKIP stays visible - an unchecked mesh
+        # must not read as a checked-and-healthy one.
+        body = f"Signed volume: {report.volume:.3f}   Pieces: {report.components}"
+        if not report.self_intersection_checked:
+            body += "\n(Self-intersection check skipped: mesh too large.)"
         if report.ok:
             QMessageBox.information(
-                self, f"Mesh Health - {obj['name']}",
+                self, f"Mesh Health - {obj.name}",
                 "This mesh is valid.\n\n" + body,
             )
         else:
             detail = "\n".join(f"- {p}" for p in report.problems)
             answer = QMessageBox.question(
-                self, f"Mesh Health - {obj['name']}",
+                self, f"Mesh Health - {obj.name}",
                 "This mesh has problems:\n" + detail + "\n\n" + body
                 + "\n\nAttempt automatic repair?\n"
                   "(Welds vertices, removes degenerate/duplicate faces and caps holes;\n"
@@ -399,35 +408,32 @@ class MainWindow(QMainWindow):
                 QMessageBox.No,
             )
             if answer == QMessageBox.Yes:
-                self._repair_active_object(obj)
+                self._repair_active_object(index)
 
-    def _repair_active_object(self, obj) -> None:
-        """Run repair_mesh on an object and replace its geometry in place."""
-        from types import SimpleNamespace
+    @report_errors("Automatic repair failed")
+    def _repair_active_object(self, index: int) -> None:
+        """Run repair_mesh on the object at ``index`` and apply it via the scene."""
+        from src.mesh_repair import mesh_health, repair_mesh
 
-        from src.mesh_ops import mesh_health, repair_mesh
+        obj = self.viewer.scene.get_objects()[index]
+        work = obj.local_mesh()  # snapshot on the GUI thread for the worker
 
-        try:
-            def _work():
-                repaired = repair_mesh(
-                    SimpleNamespace(vertices=obj["verts"], triangles=obj["tris"])
-                )
-                return repaired, mesh_health(repaired)
+        def _work():
+            repaired = repair_mesh(work)
+            return repaired, mesh_health(repaired)
 
-            repaired, after = run_busy(self, "Repairing mesh\u2026", _work)
-        except Exception as e:
-            QMessageBox.critical(self, "Repair failed", f"Automatic repair failed: {e}")
-            return
+        repaired, after = run_busy(self, "Repairing mesh\u2026", _work)
         if after.ok:
-            # Replace geometry in place; transforms live on separate keys so the
-            # object keeps its position/rotation/scale. Drop the render cache so
-            # the viewer rebuilds its vertex arrays from the new mesh.
-            obj["verts"] = np.asarray(repaired.vertices).copy()
-            obj["tris"] = np.asarray(repaired.triangles).copy()
-            obj.pop("render_arrays", None)
-            self.viewer.update()
+            # Apply through the model so every subscriber hears about it; the
+            # STRUCTURE notification rebuilds render caches and repaints.
+            # Transforms stay untouched so the object keeps its placement.
+            self.viewer.scene.set_object_geometry(
+                index,
+                np.asarray(repaired.vertices).copy(),
+                np.asarray(repaired.triangles).copy(),
+            )
             QMessageBox.information(
-                self, f"Repair complete - {obj['name']}",
+                self, f"Repair complete - {obj.name}",
                 "The mesh was repaired successfully.\n\n"
                 f"Watertight: yes   Pieces: {after.components}   "
                 f"Volume: {after.volume:.3f}\n\n"
@@ -436,7 +442,7 @@ class MainWindow(QMainWindow):
         else:
             remaining = "\n".join(f"- {p}" for p in after.problems)
             QMessageBox.warning(
-                self, f"Repair incomplete - {obj['name']}",
+                self, f"Repair incomplete - {obj.name}",
                 "The mesh was left unchanged; automatic repair could not fix:\n"
                 + remaining,
             )
@@ -444,85 +450,78 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     # File operations
     # ------------------------------------------------------------------ #
+    @report_errors("Failed to open file")
     def open_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Open Mesh", "", "Mesh Files (*.stl *.obj)")
         if not path:
             return
-        try:
-            from src.mesh_ops import is_watertight, load_mesh
-            mesh = run_busy(
-                self, f"Loading {Path(path).name}\u2026", lambda: load_mesh(path)
-            )
-            name = self._unique_name(Path(path).stem)
-            idx = self.viewer.add_object(mesh, name=name)
-            self._refresh_object_list(select_name=self.viewer.get_objects()[idx]["name"])
-            try:
-                if not is_watertight(mesh):
-                    self.statusBar().showMessage(
-                        f"'{name}' is not watertight - booleans may fail; run "
-                        "Operations > Check Mesh Health for details", 8000,
-                    )
-            except Exception:
-                pass
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to open file: {e}")
+        from src.mesh_io import load_mesh
+        from src.mesh_repair import is_watertight
 
+        mesh = run_busy(
+            self, f"Loading {Path(path).name}\u2026", lambda: load_mesh(path)
+        )
+        name = self._unique_name(Path(path).stem)
+        self.viewer.scene.add_object(mesh, name=name)  # STRUCTURE refreshes UI
+        try:
+            if not is_watertight(mesh):
+                self.statusBar().showMessage(
+                    f"'{name}' is not watertight - booleans may fail; run "
+                    "Operations > Check Mesh Health for details", 8000,
+                )
+        except Exception:
+            pass  # advisory probe only — never blocks a successful load
+
+    @report_errors("Failed to save file")
     def save_file(self) -> None:
-        if not self.viewer.get_objects():
-            QMessageBox.warning(self, "Warning", "No mesh loaded to save.")
+        if not require_objects(self.viewer.scene, self):
             return
         path, _ = QFileDialog.getSaveFileName(
             self, "Save Mesh As", "", "Mesh Files (*.stl *.obj *.3mf)"
         )
         if not path:
             return
-        try:
-            from src.mesh_ops import save_mesh
-            merged = self.viewer.merged_mesh()
-            save_mesh(merged, path)
-            QMessageBox.information(self, "Saved", f"Mesh saved to {path}")
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to save file: {e}")
+        from src.mesh_io import save_mesh
+
+        merged = self.viewer.scene.merged_mesh()
+        save_mesh(merged, path)
+        QMessageBox.information(self, "Saved", f"Mesh saved to {path}")
 
     # ------------------------------------------------------------------ #
     # STEP export
     # ------------------------------------------------------------------ #
     def export_step(self) -> None:
-        if not self.viewer.get_objects():
-            QMessageBox.warning(self, "Warning", "No mesh loaded to export.")
+        if not require_objects(self.viewer.scene, self):
             return
-        merged = self.viewer.merged_mesh()
+        merged = self.viewer.scene.merged_mesh()
         self._export_step_dialog(
             np.asarray(merged.vertices), np.asarray(merged.triangles)
         )
 
     def export_active_step(self) -> None:
-        index = self.viewer.active_index
-        if index < 0:
-            QMessageBox.warning(self, "Warning", "No active object selected.")
+        index = require_active_object(self.viewer.scene, self)
+        if index is None:
             return
-        obj = self.viewer.get_objects()[index]
+        obj = self.viewer.scene.get_objects()[index]
         self._export_step_dialog(
-            self.viewer.transformed_vertices(index), obj["tris"]
+            self.viewer.scene.transformed_vertices(index), obj.tris
         )
 
+    @report_errors("Failed to export STEP")
     def _export_step_dialog(self, verts, faces) -> None:
         path, _ = QFileDialog.getSaveFileName(
             self, "Export STEP", "", "STEP Files (*.step *.stp)"
         )
         if not path:
             return
-        if not path.lower().endswith((".step", ".stp")):
-            path += ".step"
-        try:
-            from src.step_ops import mesh_to_step
+        from src.reconstruct_session import normalize_step_path
 
-            result = run_busy(
-                self, "Exporting STEP\u2026", lambda: mesh_to_step(verts, faces, path)
-            )
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to export STEP: {e}")
-            return
+        path = normalize_step_path(path)
+        from src.step_ops import mesh_to_step
+
+        result = run_busy(
+            self, "Exporting STEP\u2026", lambda: mesh_to_step(verts, faces, path)
+        )
         message = f"STEP exported to {result.path}\n{result.summary}"
         if not result.watertight:
             message += (
@@ -534,66 +533,55 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     # CAD reconstruction (detect -> review -> rebuild as B-rep)
     # ------------------------------------------------------------------ #
+    @report_errors("Failed to reconstruct CAD")
     def reconstruct_active_cad(self) -> None:
-        index = self.viewer.active_index
-        if index < 0:
-            QMessageBox.warning(self, "Warning", "No active object selected.")
+        index = require_active_object(self.viewer.scene, self)
+        if index is None:
             return
-        obj = self.viewer.get_objects()[index]
-        verts = self.viewer.transformed_vertices(index)
-        from src.gui.review_dialog import FeatureReviewDialog
-        from src.reconstruct import DetectOptions, SnapList, detect_features
+        obj = self.viewer.scene.get_objects()[index]
+        verts = self.viewer.scene.transformed_vertices(index)
 
-        # Slightly looser tolerances than the defaults: scans rarely sit
-        # perfectly on their nominal geometry; the dialog exposes both knobs.
-        opts = DetectOptions(plane_distance=0.2, cylinder_distance=0.2)
-        snap = SnapList.default()
-        while True:
-            try:
-                features = detect_features(verts, obj["tris"], snap=snap, opts=opts)
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"Feature detection failed: {e}")
-                return
+        # The session owns the detect -> review loop and its policy; this slot
+        # only gathers input, shows dialogs, and builds on acceptance.
+        from src.gui.review_dialog import QtFeatureReviewer
+        from src.reconstruct_session import (
+            Cancelled,
+            Failed,
+            normalize_step_path,
+            run_reconstruction_session,
+        )
 
-            dialog = FeatureReviewDialog(features, snap, opts, self)
-            if dialog.exec_() != QDialog.Accepted:
-                return
-            if dialog.redetect_requested:
-                opts = dialog.detect_options()
-                try:
-                    snap = dialog.snap_list()
-                except ValueError as e:
-                    QMessageBox.warning(
-                        self, "Invalid snap list", f"{e}\nKeeping the previous list."
-                    )
-                continue
-            features = dialog.feature_set()
-            break
+        result = run_reconstruction_session(verts, obj.tris, QtFeatureReviewer(self))
+        if isinstance(result, Cancelled):
+            return
+        if isinstance(result, Failed):
+            QMessageBox.critical(
+                self, "Error", f"Feature detection failed: {result.reason}"
+            )
+            return
 
         path, _ = QFileDialog.getSaveFileName(
             self, "Reconstruct CAD as STEP", "", "STEP Files (*.step *.stp)"
         )
         if not path:
             return
-        if not path.lower().endswith((".step", ".stp")):
-            path += ".step"
-        try:
-            from src.cad_build import features_to_step
+        from src.cad_build import features_to_step
 
-            # The dialog already dropped/unselected partial walls it rejected.
-            result = features_to_step(features, path, verts=verts, convex_arc_min=0.0)
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to build STEP: {e}")
-            return
+        # Reviewed build: the reviewer already dropped or ticked every
+        # partial wall, so the rebuild threshold must not re-apply.
+        built = features_to_step(
+            result.features, normalize_step_path(path), verts=verts, reviewed=True
+        )
         QMessageBox.information(
-            self, "Reconstruct CAD", f"STEP written to {result.path}\n{result.summary}"
+            self, "Reconstruct CAD", f"STEP written to {built.path}\n{built.summary}"
         )
 
     # ------------------------------------------------------------------ #
     # Project persistence (.stlproj)
     # ------------------------------------------------------------------ #
+    @report_errors("Failed to open project")
     def open_project(self) -> None:
-        if self.viewer.get_objects():
+        if self.viewer.scene.get_objects():
             resp = QMessageBox.question(
                 self,
                 "Open Project",
@@ -608,19 +596,14 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        try:
-            self.viewer.load_project(path)
-            objs = self.viewer.get_objects()
-            sel = None
-            if 0 <= self.viewer.active_index < len(objs):
-                sel = objs[self.viewer.active_index]["name"]
-            self._refresh_object_list(select_name=sel)
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to open project: {e}")
+        loaded = SceneModel.load_project(path)
+        # In-place swap keeps the scene instance (and every subscription)
+        # alive; its STRUCTURE notification refreshes list, view and UI.
+        self.viewer.scene.replace_all(loaded.objects, loaded.active_index)
 
+    @report_errors("Failed to save project")
     def save_project(self) -> None:
-        if not self.viewer.get_objects():
-            QMessageBox.warning(self, "Warning", "No objects to save.")
+        if not require_objects(self.viewer.scene, self):
             return
         path, _ = QFileDialog.getSaveFileName(
             self, "Save Project As", "", "STL Meddler Project (*.stlproj)"
@@ -629,14 +612,11 @@ class MainWindow(QMainWindow):
             return
         if not path.lower().endswith(".stlproj"):
             path += ".stlproj"
-        try:
-            self.viewer.save_project(path)
-            QMessageBox.information(self, "Saved", f"Project saved to {path}")
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to save project: {e}")
+        self.viewer.scene.save_project(path)
+        QMessageBox.information(self, "Saved", f"Project saved to {path}")
 
     def _unique_name(self, base):
-        existing = {o["name"] for o in self.viewer.get_objects()}
+        existing = {o.name for o in self.viewer.scene.get_objects()}
         if base not in existing:
             return base
         i = 1
@@ -647,6 +627,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     # Operations
     # ------------------------------------------------------------------ #
+    @report_errors("Failed to create primitive")
     def create_primitive(self) -> None:
         from PyQt5.QtWidgets import QDialog
 
@@ -656,22 +637,19 @@ class MainWindow(QMainWindow):
         if dialog.exec_() != QDialog.Accepted:
             return
         shape, kwargs = dialog.values()
-        try:
-            from src.mesh_ops import create_primitive as make_primitive
-            mesh = make_primitive(shape, **kwargs)
-            name = self._unique_name(shape)
-            idx = self.viewer.add_object(mesh, name=name)
-            self._refresh_object_list(select_name=self.viewer.get_objects()[idx]["name"])
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to create primitive: {e}")
+        from src.primitives import create_primitive as make_primitive
+
+        mesh = make_primitive(shape, **kwargs)
+        name = self._unique_name(shape)
+        self.viewer.scene.add_object(mesh, name=name)  # STRUCTURE refreshes UI
 
     def _boolean_op(self, kind):
-        if self.viewer.active_index < 0:
-            QMessageBox.warning(self, "Warning", "Select an object first.")
+        scene = self.viewer.scene
+        active = require_active_object(scene, self)
+        if active is None:
             return
-        objs = self.viewer.get_objects()
-        active = self.viewer.active_index
-        others = [o["name"] for i, o in enumerate(objs) if i != active]
+        objs = scene.get_objects()
+        others = [o.name for i, o in enumerate(objs) if i != active]
         if not others:
             QMessageBox.warning(
                 self, "Warning", "Need at least two objects to perform a boolean."
@@ -680,7 +658,7 @@ class MainWindow(QMainWindow):
 
         from PyQt5.QtWidgets import QInputDialog
 
-        active_name = objs[active]["name"]
+        active_name = objs[active].name
         if kind == "difference":
             title = "Boolean Difference"
             prompt = f"Subtract which object from '{active_name}'?"
@@ -693,51 +671,69 @@ class MainWindow(QMainWindow):
         )
         if not ok or not other_name:
             return
-        try:
-            other_index = self.viewer.get_index(other_name)
-            result_name = run_busy(
-                self,
-                f"Running {title}\u2026",
-                lambda: self.viewer.scene.boolean_active_with(other_index, kind),
-            )
-            if result_name is not None:
-                self.viewer.refresh_after_model_change()
-                self._refresh_object_list(select_name=result_name)
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"{title} operation failed: {e}")
+        from src.mesh_boolean import boolean_difference, boolean_union
 
+        other_index = scene.get_index(other_name)
+        # Snapshot the operands as detached world-space meshes on the GUI
+        # thread; the worker only ever sees plain arrays.
+        mesh_a = objs[active].world_mesh()
+        mesh_b = objs[other_index].world_mesh()
+        func = boolean_difference if kind == "difference" else boolean_union
+        result = run_busy(self, f"Running {title}\u2026", lambda: func(mesh_a, mesh_b))
+
+        # Apply on the GUI thread through notifying mutators only. Both
+        # operands are consumed; the result is named after A (world-space
+        # geometry, so no auto-align).
+        name_a = objs[active].name
+        scene.remove_by_name(name_a)
+        scene.remove_by_name(other_name)
+        scene.add_object(result, name=self._unique_name(name_a), auto_align=False)
+
+    @report_errors("Boolean Difference failed")
     def boolean_difference(self) -> None:
         self._boolean_op("difference")
 
+    @report_errors("Boolean Union failed")
     def boolean_union(self) -> None:
         self._boolean_op("union")
 
     # ------------------------------------------------------------------ #
     # Cut (single unified implementation)
     # ------------------------------------------------------------------ #
+    @report_errors("Failed to cut mesh")
     def perform_cut(self) -> None:
-        if self.viewer.active_index < 0:
-            QMessageBox.warning(self, "Warning", "No mesh loaded to cut.")
+        scene = self.viewer.scene
+        index = require_active_object(scene, self)
+        if index is None:
             return
         z_height = self.cut_z_spin.value()
-        try:
-            added = run_busy(
-                self,
-                f"Cutting mesh at Z={z_height}\u2026",
-                lambda: self.viewer.scene.cut_active_at_z(z_height),
-            )
-            self.viewer.refresh_after_model_change()
-            select = added[0] if added else None
-            self._refresh_object_list(select_name=select)
-            if added:
-                msg = f"Mesh cut at Z={z_height}. Parts: {', '.join(added)}."
-                QMessageBox.information(self, "Cut Complete", msg)
-            else:
-                QMessageBox.warning(
-                    self, "Cut Result", f"Mesh cut at Z={z_height} but no parts remain."
+        from src.mesh_boolean import cut_mesh_at_z
+
+        obj = scene.get_objects()[index]
+        base_name = obj.name
+        work = obj.world_mesh()  # snapshot on the GUI thread for the worker
+        bottom, top = run_busy(
+            self, f"Cutting mesh at Z={z_height}\u2026", lambda: cut_mesh_at_z(work, z_height)
+        )
+
+        # Apply on the GUI thread through notifying mutators only. The
+        # pieces are already world-space geometry, so no auto-align.
+        scene.remove_object(index)
+        added: list[str] = []
+        for piece, suffix in ((bottom, "_bottom"), (top, "_top")):
+            if piece is not None and len(piece.vertices):
+                idx = scene.add_object(
+                    piece, name=self._unique_name(f"{base_name}{suffix}"),
+                    auto_align=False,
                 )
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to cut mesh: {e}")
+                added.append(scene.get_objects()[idx].name)
+        if added:
+            msg = f"Mesh cut at Z={z_height}. Parts: {', '.join(added)}."
+            QMessageBox.information(self, "Cut Complete", msg)
+        else:
+            QMessageBox.warning(
+                self, "Cut Result", f"Mesh cut at Z={z_height} but no parts remain."
+            )
 
     # ------------------------------------------------------------------ #
     # Delete
@@ -747,13 +743,9 @@ class MainWindow(QMainWindow):
         if not selected:
             return
         name = selected[0].text()
-        idx = self.viewer.get_index(name)
+        idx = self.viewer.scene.get_index(name)
         if idx >= 0:
-            self.viewer.remove_object(idx)
-        active_name = None
-        if 0 <= self.viewer.active_index < len(self.viewer.get_objects()):
-            active_name = self.viewer.get_objects()[self.viewer.active_index]["name"]
-        self._refresh_object_list(select_name=active_name)
+            self.viewer.scene.remove_object(idx)  # STRUCTURE syncs list + UI
 
     # ------------------------------------------------------------------ #
     # Cut plane preview

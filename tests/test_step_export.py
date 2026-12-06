@@ -12,10 +12,10 @@ trimesh = pytest.importorskip("trimesh")
 
 @pytest.fixture(scope="module")
 def ocp_available():
-    from src.step_ops import _load_ocp
+    from src.ocp_kernel import bindings
 
     try:
-        _load_ocp()
+        bindings()
     except RuntimeError as e:
         pytest.skip(str(e))
 

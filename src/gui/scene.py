@@ -12,42 +12,210 @@ import io
 import json
 import math
 import zipfile
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Literal, TypedDict
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from enum import Enum, auto
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+from src.mesh_like import MeshArrays
 
 from .picking import ray_aabb, ray_triangles_nearest
 
 if TYPE_CHECKING:  # imported for static analysis only, never at runtime here
-    import open3d as o3d
-
-    type TriangleMesh = "o3d.geometry.TriangleMesh"
+    from src.mesh_like import MeshLike
 
 
-class _SceneObjectRequired(TypedDict):
-    verts: np.ndarray
-    tris: np.ndarray
-    name: str
-    rot_x: float
-    rot_y: float
-    rot_z: float
-    trans_x: float
-    trans_y: float
-    trans_z: float
-    color: tuple[float, ...]
+class SceneChangeKind(Enum):
+    """Domain of a scene mutation; drives which subscribers are notified."""
+
+    STRUCTURE = auto()  # object list membership or geometry changed
+    POSE = auto()       # an object's transform changed
+    ACTIVE = auto()     # the selected object changed
 
 
-class SceneObject(_SceneObjectRequired, total=False):
-    # Optional raw 4x4 matrix that overrides the Euler+translation model when set.
-    matrix_override: np.ndarray
-    # Per-axis scale factors applied before rotation (M = T * R * S). Default 1.0.
-    scale_x: float
-    scale_y: float
-    scale_z: float
-    # Optional expanded (positions, normals) float32 arrays cached by the viewer
-    # for fast vertex-array draws.
-    render_arrays: tuple[np.ndarray, np.ndarray]
+# The implication rule, in exactly one place: a STRUCTURE change may move the
+# selection and every derived view, so it fans out to all three hook kinds;
+# POSE and ACTIVE changes stay in their own lane.
+_FANOUT: dict[SceneChangeKind, frozenset[SceneChangeKind]] = {
+    SceneChangeKind.STRUCTURE: frozenset(SceneChangeKind),
+    SceneChangeKind.POSE: frozenset({SceneChangeKind.POSE}),
+    SceneChangeKind.ACTIVE: frozenset({SceneChangeKind.ACTIVE}),
+}
+
+
+@dataclass(frozen=True)
+class SceneChange:
+    """One scene mutation. ``name_hint`` names the new/renamed part (when the
+    dispatcher knows one) so listeners can, e.g., select its list row."""
+
+    kind: SceneChangeKind
+    name_hint: str | None = None
+
+
+# A subscriber callback; receives every change its hook kind is reached by.
+SceneListener = Callable[[SceneChange], None]
+
+
+class SceneObject:
+    """One scene object: mesh geometry + pose + colour, with behaviour attached.
+
+    Geometry is read-only through :attr:`verts` / :attr:`tris`; the only way to
+    change it is :meth:`set_geometry`, which bumps :attr:`geometry_version` so
+    derived caches (see :meth:`render_arrays`) invalidate themselves without any
+    caller having to remember to clear them.
+
+    Pose is Euler angles + translation with per-axis scale (``M = T * R * S``);
+    ``matrix_override``, when set, replaces that decomposition until something
+    bakes it back out.
+    """
+
+    def __init__(
+        self,
+        verts: np.ndarray,
+        tris: np.ndarray,
+        name: str,
+        color: tuple[float, ...],
+        rot_x: float = 0.0,
+        rot_y: float = 0.0,
+        rot_z: float = 0.0,
+        trans_x: float = 0.0,
+        trans_y: float = 0.0,
+        trans_z: float = 0.0,
+        scale_x: float = 1.0,
+        scale_y: float = 1.0,
+        scale_z: float = 1.0,
+    ) -> None:
+        self._verts = verts
+        self._tris = tris
+        self.name = name
+        self.color = color
+        self.rot_x = float(rot_x)
+        self.rot_y = float(rot_y)
+        self.rot_z = float(rot_z)
+        self.trans_x = float(trans_x)
+        self.trans_y = float(trans_y)
+        self.trans_z = float(trans_z)
+        self.scale_x = float(scale_x)
+        self.scale_y = float(scale_y)
+        self.scale_z = float(scale_z)
+        # Optional raw 4x4 matrix that overrides the Euler+translation model when set.
+        self.matrix_override: np.ndarray | None = None
+        # Bumped by every set_geometry(); derived caches key on it.
+        self.geometry_version = 0
+        self._render_cache: tuple[int, tuple[np.ndarray, np.ndarray]] | None = None
+
+    @property
+    def verts(self) -> np.ndarray:
+        """Local-space vertices (Nx3); transform via :meth:`model_matrix`."""
+        return self._verts
+
+    @property
+    def tris(self) -> np.ndarray:
+        """Triangle indices (Mx3) into the *local* ``verts``."""
+        return self._tris
+
+    def set_geometry(self, verts: np.ndarray, tris: np.ndarray) -> None:
+        """Replace the mesh and bump :attr:`geometry_version`.
+
+        The single mutation path for geometry: transforms live on separate
+        attributes, so an in-place repair keeps the object's pose.
+        """
+        self._verts = verts
+        self._tris = tris
+        self.geometry_version += 1
+
+    def model_matrix(self) -> np.ndarray:
+        """The object's current pose as a 4x4 matrix.
+
+        Returns ``matrix_override`` verbatim when set — otherwise builds
+        ``T * Rz*Ry*Rx * S`` from the Euler/translation/scale attributes. This
+        is the one place the dual pose representation is resolved; every reader
+        of an object's world placement goes through here (via :meth:`world_verts`).
+        """
+        if self.matrix_override is not None:
+            return self.matrix_override
+        M = np.eye(4)
+        S = np.diag([self.scale_x, self.scale_y, self.scale_z])
+        M[:3, :3] = rotation_matrix(self.rot_x, self.rot_y, self.rot_z) @ S
+        M[0, 3] = self.trans_x
+        M[1, 3] = self.trans_y
+        M[2, 3] = self.trans_z
+        return M
+
+    def world_verts(self) -> np.ndarray:
+        """Vertices transformed into world space by :meth:`model_matrix`."""
+        M = np.asarray(self.model_matrix(), dtype=float)
+        h = np.hstack([self._verts, np.ones((len(self._verts), 1))])
+        return (M @ h.T).T[:, :3]
+
+    def local_mesh(self) -> MeshArrays:
+        """The mesh as authored — untransformed verts with their own tris.
+
+        The arrays alias this object's buffers; geometry changes replace them
+        via :meth:`set_geometry` and never mutate in place, so a ``MeshArrays``
+        captured on the GUI thread is a stable snapshot for worker threads.
+        """
+        return MeshArrays(self._verts, self._tris)
+
+    def world_mesh(self) -> MeshArrays:
+        """The mesh placed in world space: transformed verts, still-local tris.
+
+        Names the convention every boolean/cut/export call site used to
+        re-derive by hand (``transformed_vertices(i)`` + ``obj["tris"]``).
+        Fresh vertex array; shares ``tris`` under :meth:`local_mesh`'s
+        snapshot convention.
+        """
+        return MeshArrays(self.world_verts(), self._tris)
+
+    def render_arrays(self) -> tuple[np.ndarray, np.ndarray]:
+        """Expanded ``(positions, normals)`` float32 arrays for vertex-array draws.
+
+        Triangles are expanded once (face normals duplicated to their three
+        vertices for flat shading) and cached on the object, keyed by
+        :attr:`geometry_version` — a mesh with hundreds of thousands of facets
+        costs a single ``glDrawArrays`` per frame instead of millions of
+        immediate-mode calls, and any geometry change rebuilds them.
+        """
+        cached = self._render_cache
+        if cached is not None and cached[0] == self.geometry_version:
+            return cached[1]
+        tris = self._tris
+        v0 = self._verts[tris[:, 0]]
+        v1 = self._verts[tris[:, 1]]
+        v2 = self._verts[tris[:, 2]]
+        normals = np.cross(v1 - v0, v2 - v0)
+        lengths = np.linalg.norm(normals, axis=1, keepdims=True)
+        lengths[lengths == 0.0] = 1.0
+        normals = normals / lengths
+        positions = np.ascontiguousarray(
+            np.concatenate([v0[:, None], v1[:, None], v2[:, None]], axis=1).reshape(-1, 3),
+            dtype=np.float32,
+        )
+        normals = np.ascontiguousarray(np.repeat(normals, 3, axis=0), dtype=np.float32)
+        arrays = (positions, normals)
+        self._render_cache = (self.geometry_version, arrays)
+        return arrays
+
+
+@dataclass(frozen=True)
+class Transform:
+    """Immutable snapshot of an object's pose attributes.
+
+    What the transform UI reads to populate its spin boxes; defaults are the
+    identity pose so a "no active object" read needs no special case.
+    """
+
+    rot_x: float = 0.0
+    rot_y: float = 0.0
+    rot_z: float = 0.0
+    trans_x: float = 0.0
+    trans_y: float = 0.0
+    trans_z: float = 0.0
+    scale_x: float = 1.0
+    scale_y: float = 1.0
+    scale_z: float = 1.0
 
 
 # Budgets applied to untrusted .stlproj input; see SceneModel.load_project.
@@ -68,19 +236,6 @@ def rotation_matrix(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
     R_y = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
     R_z = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
     return R_z @ R_y @ R_x
-
-
-def model_matrix(obj: SceneObject) -> np.ndarray:
-    """Build a 4x4 model matrix (T * Rz*Ry*Rx * S) for an object dict."""
-    M = np.eye(4)
-    S = np.diag([
-        obj.get("scale_x", 1.0), obj.get("scale_y", 1.0), obj.get("scale_z", 1.0),
-    ])
-    M[:3, :3] = rotation_matrix(obj["rot_x"], obj["rot_y"], obj["rot_z"]) @ S
-    M[0, 3] = obj["trans_x"]
-    M[1, 3] = obj["trans_y"]
-    M[2, 3] = obj["trans_z"]
-    return M
 
 
 def rotation_from_to(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -116,19 +271,50 @@ def matrix_to_euler(R: np.ndarray) -> tuple[float, float, float]:
 
 
 class SceneModel:
-    """Ordered collection of independently transformable mesh objects."""
+    """Ordered collection of independently transformable mesh objects.
+
+    The sanctioned mutation interface for the scene: every mutator emits a
+    :class:`SceneChange` once (no matter how many domains it touches), and
+    subscribers registered through :meth:`on_structure` / :meth:`on_pose` /
+    :meth:`on_active` react. Mutations must happen on the GUI thread — the
+    callbacks run synchronously from here.
+    """
 
     def __init__(self) -> None:
         self.objects: list[SceneObject] = []
         self.active_index: int = -1
+        # One subscriber list; each entry is (kinds it listens to, callback).
+        self._subscribers: list[tuple[frozenset[SceneChangeKind], SceneListener]] = []
+
+    # ------------------------------------------------------------------ #
+    # Change notification
+    # ------------------------------------------------------------------ #
+    def on_structure(self, listener: SceneListener) -> None:
+        """Listen for object-list/geometry changes (also hears the fan-out)."""
+        self._subscribers.append((frozenset({SceneChangeKind.STRUCTURE}), listener))
+
+    def on_pose(self, listener: SceneListener) -> None:
+        """Listen for transform changes."""
+        self._subscribers.append((frozenset({SceneChangeKind.POSE}), listener))
+
+    def on_active(self, listener: SceneListener) -> None:
+        """Listen for selection changes."""
+        self._subscribers.append((frozenset({SceneChangeKind.ACTIVE}), listener))
+
+    def _notify(self, change: SceneChange) -> None:
+        reached = _FANOUT[change.kind]
+        for interests, listener in list(self._subscribers):
+            if reached & interests:
+                listener(change)
 
     # ------------------------------------------------------------------ #
     # Object management
     # ------------------------------------------------------------------ #
     def add_object(
-        self, mesh: TriangleMesh, name: str | None = None, auto_align: bool = True
+        self, mesh: MeshLike, name: str | None = None, auto_align: bool = True
     ) -> int:
-        """Add a mesh as an independent object and make it active. Returns index."""
+        """Add a mesh-like object (anything with vertex/triangle arrays) as an
+        independent object and make it active. Returns index."""
         if not hasattr(mesh, "vertices") or not hasattr(mesh, "triangles"):
             raise TypeError("Expected a mesh object with vertices and triangles attributes")
         verts = np.asarray(mesh.vertices).copy()
@@ -141,17 +327,19 @@ class SceneModel:
             trans_x, trans_y = -float(centroid[0]), -float(centroid[1])
             trans_z = -min_z
 
-        obj: SceneObject = {
-            "verts": verts,
-            "tris": tris,
-            "name": name or f"object_{len(self.objects)}",
-            "rot_x": 0.0, "rot_y": 0.0, "rot_z": 0.0,
-            "trans_x": trans_x, "trans_y": trans_y, "trans_z": trans_z,
-            "scale_x": 1.0, "scale_y": 1.0, "scale_z": 1.0,
-            "color": tuple(float(c) for c in np.random.uniform(0.45, 1.0, 3)),
-        }
+        final_name = name or f"object_{len(self.objects)}"
+        obj = SceneObject(
+            verts=verts,
+            tris=tris,
+            name=final_name,
+            color=tuple(float(c) for c in np.random.uniform(0.45, 1.0, 3)),
+            trans_x=trans_x, trans_y=trans_y, trans_z=trans_z,
+        )
         self.objects.append(obj)
-        self.set_active(len(self.objects) - 1)
+        # Selection moves with the new object; STRUCTURE's fan-out covers it,
+        # so this composite mutator still emits exactly one event.
+        self.active_index = len(self.objects) - 1
+        self._notify(SceneChange(SceneChangeKind.STRUCTURE, name_hint=final_name))
         return len(self.objects) - 1
 
     def remove_object(self, index: int) -> None:
@@ -162,10 +350,11 @@ class SceneModel:
             self.active_index = -1
         elif index <= self.active_index:
             self.active_index = max(0, min(self.active_index - 1, len(self.objects) - 1))
+        self._notify(SceneChange(SceneChangeKind.STRUCTURE))
 
     def remove_by_name(self, name: str) -> bool:
         for i, obj in enumerate(self.objects):
-            if obj["name"] == name:
+            if obj.name == name:
                 self.remove_object(i)
                 return True
         return False
@@ -175,14 +364,39 @@ class SceneModel:
 
     def get_index(self, name: str) -> int:
         for i, obj in enumerate(self.objects):
-            if obj["name"] == name:
+            if obj.name == name:
                 return i
         return -1
 
     def set_active(self, index: int) -> None:
-        if not (-1 <= index < len(self.objects)):
+        if not (-1 <= index < len(self.objects)) or index == self.active_index:
             return
         self.active_index = index
+        hint = self.objects[index].name if index >= 0 else None
+        self._notify(SceneChange(SceneChangeKind.ACTIVE, name_hint=hint))
+
+    def replace_all(self, objects: Sequence[SceneObject], active_index: int) -> None:
+        """Swap the whole object list in place (STRUCTURE mutator).
+
+        Keeps this instance's identity — and therefore its subscriptions —
+        intact, so loading a project never orphans a viewer or window hook.
+        """
+        self.objects = list(objects)
+        n = len(self.objects)
+        if n == 0:
+            self.active_index = -1
+        else:
+            self.active_index = min(max(active_index, 0), n - 1)
+        hint = self.objects[self.active_index].name if self.active_index >= 0 else None
+        self._notify(SceneChange(SceneChangeKind.STRUCTURE, name_hint=hint))
+
+    def set_object_geometry(self, index: int, verts: np.ndarray, tris: np.ndarray) -> None:
+        """Replace one object's mesh (STRUCTURE mutator; pose is kept)."""
+        obj = self._resolve(index)
+        if obj is None:
+            return
+        obj.set_geometry(verts, tris)
+        self._notify(SceneChange(SceneChangeKind.STRUCTURE, name_hint=obj.name))
 
     # ------------------------------------------------------------------ #
     # Transforms (default to active object)
@@ -198,16 +412,18 @@ class SceneModel:
         obj = self._resolve(index)
         if obj is None:
             return
-        new_M = np.asarray(matrix, dtype=float) @ model_matrix(obj)
-        obj["matrix_override"] = new_M
+        new_M = np.asarray(matrix, dtype=float) @ obj.model_matrix()
+        obj.matrix_override = new_M
+        self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
 
     def translate(self, vec: Sequence[float], index: int | None = None) -> None:
         obj = self._resolve(index)
         if obj is None:
             return
-        obj["trans_x"] += float(vec[0])
-        obj["trans_y"] += float(vec[1])
-        obj["trans_z"] += float(vec[2])
+        obj.trans_x += float(vec[0])
+        obj.trans_y += float(vec[1])
+        obj.trans_z += float(vec[2])
+        self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
 
     def rotate(self, axis: Sequence[float], angle_rad: float, index: int | None = None) -> None:
         obj = self._resolve(index)
@@ -223,8 +439,9 @@ class SceneModel:
                       [axis_arr[2], 0, -axis_arr[0]],
                       [-axis_arr[1], axis_arr[0], 0]])
         R_inc = np.eye(3) + np.sin(a) * K + (1 - np.cos(a)) * (K @ K)
-        new_R = R_inc @ rotation_matrix(obj["rot_x"], obj["rot_y"], obj["rot_z"])
-        obj["rot_x"], obj["rot_y"], obj["rot_z"] = matrix_to_euler(new_R)
+        new_R = R_inc @ rotation_matrix(obj.rot_x, obj.rot_y, obj.rot_z)
+        obj.rot_x, obj.rot_y, obj.rot_z = matrix_to_euler(new_R)
+        self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
 
     def set_rotation(
         self,
@@ -236,12 +453,18 @@ class SceneModel:
         obj = self._resolve(index)
         if obj is None:
             return
+        applied = False
         if rx is not None:
-            obj["rot_x"] = float(rx)
+            obj.rot_x = float(rx)
+            applied = True
         if ry is not None:
-            obj["rot_y"] = float(ry)
+            obj.rot_y = float(ry)
+            applied = True
         if rz is not None:
-            obj["rot_z"] = float(rz)
+            obj.rot_z = float(rz)
+            applied = True
+        if applied:
+            self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
 
     def set_translation(
         self,
@@ -253,12 +476,18 @@ class SceneModel:
         obj = self._resolve(index)
         if obj is None:
             return
+        applied = False
         if tx is not None:
-            obj["trans_x"] = float(tx)
+            obj.trans_x = float(tx)
+            applied = True
         if ty is not None:
-            obj["trans_y"] = float(ty)
+            obj.trans_y = float(ty)
+            applied = True
         if tz is not None:
-            obj["trans_z"] = float(tz)
+            obj.trans_z = float(tz)
+            applied = True
+        if applied:
+            self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
 
     def set_scale(
         self,
@@ -271,21 +500,25 @@ class SceneModel:
         obj = self._resolve(index)
         if obj is None:
             return
-        pairs: tuple[tuple[Literal["scale_x", "scale_y", "scale_z"], float | None], ...] = (
-            ("scale_x", sx),
-            ("scale_y", sy),
-            ("scale_z", sz),
-        )
-        for key, val in pairs:
-            if val is not None and float(val) > 0.0:
-                obj[key] = float(val)
+        applied = False
+        if sx is not None and float(sx) > 0.0:
+            obj.scale_x = float(sx)
+            applied = True
+        if sy is not None and float(sy) > 0.0:
+            obj.scale_y = float(sy)
+            applied = True
+        if sz is not None and float(sz) > 0.0:
+            obj.scale_z = float(sz)
+            applied = True
+        if applied:
+            self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
 
     @staticmethod
     def _local_extent(obj: SceneObject) -> np.ndarray:
         """Unscaled bounding-box extent of the object's base geometry."""
-        if obj["verts"].size == 0:
+        if obj.verts.size == 0:
             return np.zeros(3)
-        return obj["verts"].max(axis=0) - obj["verts"].min(axis=0)
+        return obj.verts.max(axis=0) - obj.verts.min(axis=0)
 
     def get_dimensions(self, index: int | None = None) -> tuple[float, float, float]:
         """Intrinsic size (width, depth, height) in mm: local AABB extent x scale."""
@@ -293,9 +526,7 @@ class SceneModel:
         if obj is None:
             return (0.0, 0.0, 0.0)
         extent = self._local_extent(obj)
-        s = np.array([
-            obj.get("scale_x", 1.0), obj.get("scale_y", 1.0), obj.get("scale_z", 1.0),
-        ])
+        s = np.array([obj.scale_x, obj.scale_y, obj.scale_z])
         dims = (extent * s).tolist()
         return float(dims[0]), float(dims[1]), float(dims[2])
 
@@ -317,42 +548,40 @@ class SceneModel:
             return False
         extent = self._local_extent(obj)
         applied = False
-        wanted: tuple[tuple[Literal["scale_x", "scale_y", "scale_z"], float | None], ...] = (
-            ("scale_x", width),
-            ("scale_y", depth),
-            ("scale_z", height),
-        )
-        for (key, want), ext in zip(
-            wanted, (extent[0], extent[1], extent[2]), strict=True
+        scales = [obj.scale_x, obj.scale_y, obj.scale_z]
+        for i, (want, ext) in enumerate(
+            ((width, extent[0]), (depth, extent[1]), (height, extent[2]))
         ):
             if want is None or float(want) <= 0.0 or ext <= 1e-12:
                 continue
-            obj[key] = float(want) / float(ext)
+            scales[i] = float(want) / float(ext)
             applied = True
+        obj.scale_x, obj.scale_y, obj.scale_z = scales
+        if applied:
+            self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
         return applied
 
-    def get_transform(self, index: int | None = None) -> dict[str, float]:
+    def get_transform(self, index: int | None = None) -> Transform:
+        """Pose snapshot of the resolved object (identity when there is none)."""
         obj = self._resolve(index)
         if obj is None:
-            return {"rot_x": 0.0, "rot_y": 0.0, "rot_z": 0.0,
-                    "trans_x": 0.0, "trans_y": 0.0, "trans_z": 0.0,
-                    "scale_x": 1.0, "scale_y": 1.0, "scale_z": 1.0}
-        return {
-            "rot_x": obj["rot_x"], "rot_y": obj["rot_y"], "rot_z": obj["rot_z"],
-            "trans_x": obj["trans_x"], "trans_y": obj["trans_y"], "trans_z": obj["trans_z"],
-            "scale_x": obj.get("scale_x", 1.0), "scale_y": obj.get("scale_y", 1.0),
-            "scale_z": obj.get("scale_z", 1.0),
-        }
+            return Transform()
+        return Transform(
+            rot_x=obj.rot_x, rot_y=obj.rot_y, rot_z=obj.rot_z,
+            trans_x=obj.trans_x, trans_y=obj.trans_y, trans_z=obj.trans_z,
+            scale_x=obj.scale_x, scale_y=obj.scale_y, scale_z=obj.scale_z,
+        )
 
     def align_active_to_plate(self, index: int | None = None) -> None:
         """Drop an object onto Z=0 keeping its current rotation."""
         obj = self._resolve(index)
-        if obj is None or obj["verts"].size == 0:
+        if obj is None or obj.verts.size == 0:
             return
-        R = rotation_matrix(obj["rot_x"], obj["rot_y"], obj["rot_z"])
-        t = np.array([obj["trans_x"], obj["trans_y"], obj["trans_z"]])
-        world_z = (R @ obj["verts"].T).T[:, 2] + t[2]
-        obj["trans_z"] -= float(world_z.min())
+        R = rotation_matrix(obj.rot_x, obj.rot_y, obj.rot_z)
+        t = np.array([obj.trans_x, obj.trans_y, obj.trans_z])
+        world_z = (R @ obj.verts.T).T[:, 2] + t[2]
+        obj.trans_z -= float(world_z.min())
+        self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
 
     def center_active_on_plate(self, index: int | None = None) -> bool:
         """Centre the object's bounding box over the plate origin, resting on Z=0.
@@ -366,28 +595,28 @@ class SceneModel:
         if not (0 <= idx < len(self.objects)):
             return False
         obj = self.objects[idx]
-        if obj["verts"].size == 0:
+        if obj.verts.size == 0:
             return False
         world = self.transformed_vertices(idx)
         bmin = world.min(axis=0)
         bmax = world.max(axis=0)
         center = (bmin + bmax) / 2.0
         dx, dy, dz = -float(center[0]), -float(center[1]), -float(bmin[2])
-        if "matrix_override" in obj:
-            M = np.asarray(obj["matrix_override"], dtype=float)
-            M = M.copy()
+        if obj.matrix_override is not None:
+            M = np.asarray(obj.matrix_override, dtype=float).copy()
             M[0, 3] += dx
             M[1, 3] += dy
             M[2, 3] += dz
-            obj["rot_x"], obj["rot_y"], obj["rot_z"] = matrix_to_euler(M[:3, :3])
-            obj["trans_x"], obj["trans_y"], obj["trans_z"] = (
+            obj.rot_x, obj.rot_y, obj.rot_z = matrix_to_euler(M[:3, :3])
+            obj.trans_x, obj.trans_y, obj.trans_z = (
                 float(M[0, 3]), float(M[1, 3]), float(M[2, 3]),
             )
-            obj.pop("matrix_override")
+            obj.matrix_override = None
         else:
-            obj["trans_x"] += dx
-            obj["trans_y"] += dy
-            obj["trans_z"] += dz
+            obj.trans_x += dx
+            obj.trans_y += dy
+            obj.trans_z += dz
+        self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
         return True
 
     def align_face_to_plate(
@@ -408,17 +637,17 @@ class SceneModel:
         if not (0 <= idx < len(self.objects)):
             return False
         obj = self.objects[idx]
-        if obj["verts"].size == 0 or not (0 <= tri_index < len(obj["tris"])):
+        if obj.verts.size == 0 or not (0 <= tri_index < len(obj.tris)):
             return False
-        tri = obj["tris"][tri_index]
-        v = obj["verts"]
+        tri = obj.tris[tri_index]
+        v = obj.verts
         n = np.cross(v[tri[1]] - v[tri[0]], v[tri[2]] - v[tri[0]])
         n_len = float(np.linalg.norm(n))
         if n_len < 1e-12:
             return False
         n = n / n_len
 
-        M = np.asarray(obj.get("matrix_override", model_matrix(obj)), dtype=float)
+        M = np.asarray(obj.model_matrix(), dtype=float)
         n_world = M[:3, :3] @ n
         n_world /= max(float(np.linalg.norm(n_world)), 1e-12)
         if view_dir is not None and float(np.dot(n_world, np.asarray(view_dir, dtype=float))) > 0:
@@ -431,7 +660,7 @@ class SceneModel:
         # Dominant-edge snap: yaw so the clicked planar region's longest boundary
         # edge hits the nearest horizontal axis. The region merges triangles that
         # share the clicked plane, so quad-face triangulation diagonals are ignored.
-        tris = obj["tris"]
+        tris = obj.tris
         w_tri = world[tris]
         nrm = np.cross(w_tri[:, 1] - w_tri[:, 0], w_tri[:, 2] - w_tri[:, 0])
         ln = np.linalg.norm(nrm, axis=1)
@@ -465,41 +694,35 @@ class SceneModel:
         t_new = R_z @ R_a @ M[:3, 3]
         t_new[2] -= float(rotated[:, 2].min())
 
-        obj["rot_x"], obj["rot_y"], obj["rot_z"] = matrix_to_euler(R_new)
-        obj["trans_x"], obj["trans_y"], obj["trans_z"] = (float(t_new[0]),
-                                                          float(t_new[1]),
-                                                          float(t_new[2]))
-        obj.pop("matrix_override", None)
+        obj.rot_x, obj.rot_y, obj.rot_z = matrix_to_euler(R_new)
+        obj.trans_x, obj.trans_y, obj.trans_z = (float(t_new[0]),
+                                                 float(t_new[1]),
+                                                 float(t_new[2]))
+        obj.matrix_override = None
+        self._notify(SceneChange(SceneChangeKind.POSE, name_hint=obj.name))
         return True
 
     # ------------------------------------------------------------------ #
     # Geometry helpers
     # ------------------------------------------------------------------ #
     def transformed_vertices(self, index: int) -> np.ndarray:
-        obj = self.objects[index]
-        M = obj.get("matrix_override", model_matrix(obj))
-        h = np.hstack([obj["verts"], np.ones((len(obj["verts"]), 1))])
-        return (M @ h.T).T[:, :3]
+        return self.objects[index].world_verts()
 
-    def merged_mesh(self) -> TriangleMesh:
-        """Combine all objects into a single Open3D mesh with transforms baked in."""
-        import open3d as o3d
+    def merged_mesh(self) -> MeshArrays:
+        """Combine all objects into one ``(vertices, triangles)`` pair with transforms baked in."""
         all_verts, all_tris = [], []
         offset = 0
         for i in range(len(self.objects)):
             obj = self.objects[i]
-            if obj["tris"].size == 0:
+            if obj.tris.size == 0:
                 continue
             verts = self.transformed_vertices(i)
             all_verts.append(verts)
-            all_tris.append(obj["tris"] + offset)
+            all_tris.append(obj.tris + offset)
             offset += len(verts)
-        mesh = o3d.geometry.TriangleMesh()
-        if all_verts:
-            mesh.vertices = o3d.utility.Vector3dVector(np.vstack(all_verts))
-            mesh.triangles = o3d.utility.Vector3iVector(np.vstack(all_tris))
-            mesh.compute_vertex_normals()
-        return mesh
+        if not all_verts:
+            return MeshArrays(np.empty((0, 3)), np.empty((0, 3), dtype=np.int64))
+        return MeshArrays(np.vstack(all_verts), np.vstack(all_tris))
 
     # ------------------------------------------------------------------ #
     # Selection / picking
@@ -533,14 +756,14 @@ class SceneModel:
         best: tuple[float, int, int] | None = None
         for i in range(len(self.objects)):
             obj = self.objects[i]
-            if obj["tris"].size == 0 or obj["verts"].size == 0:
+            if obj.tris.size == 0 or obj.verts.size == 0:
                 continue
             verts = self.transformed_vertices(i)
             bmin = verts.min(axis=0)
             bmax = verts.max(axis=0)
             if not ray_aabb(origin, direction, bmin, bmax):
                 continue
-            hit = ray_triangles_nearest(origin, direction, verts, obj["tris"])
+            hit = ray_triangles_nearest(origin, direction, verts, obj.tris)
             if hit is not None and (best is None or hit[0] < best[0]):
                 best = (hit[0], i, hit[1])
         if best is None:
@@ -550,92 +773,6 @@ class SceneModel:
         return obj_index, tri_index, point
 
     # ------------------------------------------------------------------ #
-    # Operations that mutate the object list
-    # ------------------------------------------------------------------ #
-    def _unique_name(self, base: str) -> str:
-        existing = {o["name"] for o in self.objects}
-        if base not in existing:
-            return base
-        i = 1
-        while f"{base}_{i}" in existing:
-            i += 1
-        return f"{base}_{i}"
-
-    def cut_active_at_z(self, z_height: float) -> list[str]:
-        """Cut the active object's world-space geometry at ``z_height``.
-
-        Replaces the original object with up to two new objects named
-        ``<base>_bottom`` and ``<base>_top`` (already in world coordinates).
-        Returns the list of added object names.
-        """
-        import open3d as o3d
-
-        from src.mesh_ops import cut_mesh_at_z
-
-        if not (0 <= self.active_index < len(self.objects)):
-            return []
-        active = self.active_index
-        base_name = self.objects[active]["name"]
-        world_verts = self.transformed_vertices(active)
-        tris = self.objects[active]["tris"]
-        work = o3d.geometry.TriangleMesh()
-        work.vertices = o3d.utility.Vector3dVector(world_verts)
-        work.triangles = o3d.utility.Vector3iVector(tris)
-
-        bottom, top = cut_mesh_at_z(work, z_height)
-        self.remove_object(active)
-
-        added: list[str] = []
-        if bottom is not None and len(bottom.vertices):
-            idx = self.add_object(
-                bottom, name=self._unique_name(f"{base_name}_bottom"), auto_align=False
-            )
-            added.append(self.objects[idx]["name"])
-        if top is not None and len(top.vertices):
-            idx = self.add_object(top, name=self._unique_name(f"{base_name}_top"), auto_align=False)
-            added.append(self.objects[idx]["name"])
-        return added
-
-    def boolean_active_with(self, other_index: int, kind: str) -> str | None:
-        """Boolean the active object (A) with another loaded object (B).
-
-        Operates in world space so results match what is displayed. Both operand
-        objects are consumed and replaced by a single result named after A.
-        ``kind`` is "difference" (A - B) or "union". Returns the new object's name,
-        or None if the operands are invalid.
-        """
-        from types import SimpleNamespace
-
-        from src.mesh_ops import boolean_difference, boolean_union
-
-        active = self.active_index
-        if not (0 <= active < len(self.objects)):
-            return None
-        if other_index == active or not (0 <= other_index < len(self.objects)):
-            return None
-
-        name_a = self.objects[active]["name"]
-        name_b = self.objects[other_index]["name"]
-
-        mesh_a = SimpleNamespace(
-            vertices=self.transformed_vertices(active),
-            triangles=self.objects[active]["tris"],
-        )
-        mesh_b = SimpleNamespace(
-            vertices=self.transformed_vertices(other_index),
-            triangles=self.objects[other_index]["tris"],
-        )
-        func = boolean_difference if kind == "difference" else boolean_union
-        result = func(mesh_a, mesh_b)
-
-        # Remove operands by name (order-independent), then add the combined part.
-        self.remove_by_name(name_a)
-        self.remove_by_name(name_b)
-        idx = self.add_object(result, name=self._unique_name(name_a), auto_align=False)
-        return self.objects[idx]["name"]
-
-
-    # ------------------------------------------------------------------ #
     # Project persistence (.stlproj zip bundle)
     # ------------------------------------------------------------------ #
     def save_project(self, path: str) -> None:
@@ -643,20 +780,18 @@ class SceneModel:
         objects_meta = []
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
             for i, obj in enumerate(self.objects):
-                if "matrix_override" in obj:
+                if obj.matrix_override is not None:
                     # Bake the override into base geometry; emit an identity transform.
-                    verts = self.transformed_vertices(i)
+                    verts = obj.world_verts()
                     rot_x = rot_y = rot_z = 0.0
                     trans_x = trans_y = trans_z = 0.0
                     scale_x = scale_y = scale_z = 1.0
                 else:
-                    verts = obj["verts"]
-                    rot_x, rot_y, rot_z = obj["rot_x"], obj["rot_y"], obj["rot_z"]
-                    trans_x, trans_y, trans_z = obj["trans_x"], obj["trans_y"], obj["trans_z"]
-                    scale_x = obj.get("scale_x", 1.0)
-                    scale_y = obj.get("scale_y", 1.0)
-                    scale_z = obj.get("scale_z", 1.0)
-                tris = obj["tris"]
+                    verts = obj.verts
+                    rot_x, rot_y, rot_z = obj.rot_x, obj.rot_y, obj.rot_z
+                    trans_x, trans_y, trans_z = obj.trans_x, obj.trans_y, obj.trans_z
+                    scale_x, scale_y, scale_z = obj.scale_x, obj.scale_y, obj.scale_z
+                tris = obj.tris
 
                 buf = io.BytesIO()
                 np.savez(buf, verts=verts, tris=tris)
@@ -664,8 +799,8 @@ class SceneModel:
                 zf.writestr(arcname, buf.getvalue())
 
                 entry = {
-                    "name": obj["name"],
-                    "color": list(obj["color"]),
+                    "name": obj.name,
+                    "color": list(obj.color),
                     "rot_x": rot_x, "rot_y": rot_y, "rot_z": rot_z,
                     "trans_x": trans_x, "trans_y": trans_y, "trans_z": trans_z,
                     "scale_x": scale_x, "scale_y": scale_y, "scale_z": scale_z,
@@ -753,21 +888,21 @@ class SceneModel:
                     color = tuple(float(c) for c in entry["color"])
                     if len(color) != 3:
                         raise ValueError("color must have 3 components")
-                    obj: SceneObject = {
-                        "verts": verts,
-                        "tris": tris,
-                        "name": str(entry["name"]),
-                        "rot_x": float(entry.get("rot_x", 0.0)),
-                        "rot_y": float(entry.get("rot_y", 0.0)),
-                        "rot_z": float(entry.get("rot_z", 0.0)),
-                        "trans_x": float(entry.get("trans_x", 0.0)),
-                        "trans_y": float(entry.get("trans_y", 0.0)),
-                        "trans_z": float(entry.get("trans_z", 0.0)),
-                        "scale_x": float(entry.get("scale_x", 1.0)),
-                        "scale_y": float(entry.get("scale_y", 1.0)),
-                        "scale_z": float(entry.get("scale_z", 1.0)),
-                        "color": color,
-                    }
+                    obj = SceneObject(
+                        verts=verts,
+                        tris=tris,
+                        name=str(entry["name"]),
+                        color=color,
+                        rot_x=float(entry.get("rot_x", 0.0)),
+                        rot_y=float(entry.get("rot_y", 0.0)),
+                        rot_z=float(entry.get("rot_z", 0.0)),
+                        trans_x=float(entry.get("trans_x", 0.0)),
+                        trans_y=float(entry.get("trans_y", 0.0)),
+                        trans_z=float(entry.get("trans_z", 0.0)),
+                        scale_x=float(entry.get("scale_x", 1.0)),
+                        scale_y=float(entry.get("scale_y", 1.0)),
+                        scale_z=float(entry.get("scale_z", 1.0)),
+                    )
                 except (TypeError, ValueError) as exc:
                     raise ValueError(
                         f"Malformed project file: object {i} is invalid ({exc})"

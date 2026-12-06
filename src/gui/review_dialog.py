@@ -9,10 +9,14 @@ module is thin Qt glue over the pure, tested detection/build modules.
 The dialog also carries the two knobs that most often need adjusting on scans:
 
 * detection tolerances (plane / cylinder inlier distances) with a Re-detect
-  button that hands the new :class:`src.reconstruct.DetectOptions` back to the
-  caller via :attr:`redetect_requested`, and
+  button, and
 * the nominal snap list itself - editable inline, one diameter per line, with
   JSON import/export in the :class:`src.reconstruct.SnapList` schema.
+
+:class:`QtFeatureReviewer` adapts this dialog to the one-method Reviewer seam
+of :mod:`src.reconstruct_session`: each ``review()`` call opens a fresh modal
+and maps its outcome to an ``Accept`` / ``Redetect`` / ``Cancel`` decision, so
+the reconstruct loop and its policy live headlessly in the session module.
 """
 
 from __future__ import annotations
@@ -34,7 +38,6 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QTableWidget,
@@ -42,7 +45,11 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
 )
 
+from src.cad_build import wall_worth_rebuilding
 from src.reconstruct import DetectOptions, FeatureSet, SnapList
+from src.reconstruct_session import Accept, Cancel, Redetect, ReviewDecision
+
+from .errors import report_exception
 
 
 def _parse_diameters(text: str) -> list[float]:
@@ -75,7 +82,7 @@ class FeatureReviewDialog(QDialog):
         self.setMinimumWidth(620)
         self._features = features
         self._opts = opts or DetectOptions()
-        self.redetect_requested = False
+        self._redetect_requested = False
 
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel(features.summary()))
@@ -127,8 +134,10 @@ class FeatureReviewDialog(QDialog):
             self.table.setItem(row, 3, depth_item)
 
             use = QCheckBox()
-            # Partial outer-wall arcs are not rebuilt as cylinders by default.
-            use.setChecked(hole.concave or hole.arc_deg >= 270.0)
+            # Partial outer-wall arcs are not rebuilt as cylinders by default;
+            # cad_build owns this predicate for every build that is not a
+            # reviewed build.
+            use.setChecked(wall_worth_rebuilding(hole))
             self.table.setCellWidget(row, 4, use)
             self._uses.append(use)
 
@@ -204,7 +213,7 @@ class FeatureReviewDialog(QDialog):
         return box
 
     def _request_redetect(self) -> None:
-        self.redetect_requested = True
+        self._redetect_requested = True
         self.accept()
 
     def _on_snap_edited(self) -> None:
@@ -246,7 +255,7 @@ class FeatureReviewDialog(QDialog):
         try:
             snap = SnapList.load(path)
         except Exception as e:
-            QMessageBox.warning(self, "Import failed", str(e))
+            report_exception(self, "Import failed", e)
             return
         self._load_snap_into_editor(snap)
 
@@ -261,7 +270,7 @@ class FeatureReviewDialog(QDialog):
         try:
             self.snap_list().save(path)
         except Exception as e:
-            QMessageBox.warning(self, "Export failed", str(e))
+            report_exception(self, "Export failed", e)
 
     def _reset_snap(self) -> None:
         self._load_snap_into_editor(SnapList.default())
@@ -280,6 +289,10 @@ class FeatureReviewDialog(QDialog):
     # ------------------------------------------------------------------ #
     # Results
     # ------------------------------------------------------------------ #
+    def wants_redetect(self) -> bool:
+        """True when the dialog was accepted through the Re-detect button."""
+        return self._redetect_requested
+
     def detect_options(self) -> DetectOptions:
         """Current tuning values merged into the options the dialog opened with."""
         return replace(
@@ -313,3 +326,35 @@ class FeatureReviewDialog(QDialog):
                 diameter = hole.diameter
             holes.append(replace(hole, diameter=diameter))
         return replace(self._features, holes=holes)
+
+
+class QtFeatureReviewer:
+    """Adapter satisfying :class:`src.reconstruct_session.Reviewer`.
+
+    Each :meth:`review` call opens a fresh modal dialog over the candidate
+    feature set and maps its outcome to exactly one session decision. An
+    invalid snap-list edit warns here (view feedback) and yields
+    ``Redetect(snap=None)`` -- keeping the previous list is session policy.
+    """
+
+    def __init__(self, parent=None) -> None:
+        self._parent = parent
+
+    def review(
+        self, features: FeatureSet, snap: SnapList, opts: DetectOptions
+    ) -> ReviewDecision:
+        dialog = FeatureReviewDialog(features, snap, opts, self._parent)
+        if dialog.exec_() != QDialog.Accepted:
+            return Cancel()
+        if not dialog.wants_redetect():
+            return Accept(dialog.feature_set())
+
+        new_snap: SnapList | None
+        try:
+            new_snap = dialog.snap_list()
+        except ValueError as e:
+            report_exception(
+                self._parent, "Invalid snap list", e, note="Keeping the previous list."
+            )
+            new_snap = None
+        return Redetect(opts=dialog.detect_options(), snap=new_snap)

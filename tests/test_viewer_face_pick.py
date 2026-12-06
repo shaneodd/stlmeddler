@@ -60,7 +60,7 @@ def test_banner_shows_only_while_armed(qapp):
 
 def test_hover_records_face_and_clears_on_exit(qapp):
     viewer = _viewer(qapp)
-    viewer.add_object(_box(), name="box", auto_align=False)
+    viewer.scene.add_object(_box(), name="box", auto_align=False)
     viewer.start_face_pick_mode()
     viewer._last_hover_at = 0.0
     viewer._update_hover(200, 200)  # centre of the framed box
@@ -73,7 +73,7 @@ def test_hover_records_face_and_clears_on_exit(qapp):
 
 def test_hover_misses_empty_space(qapp):
     viewer = _viewer(qapp)
-    viewer.add_object(_box(), name="box", auto_align=False)
+    viewer.scene.add_object(_box(), name="box", auto_align=False)
     viewer.start_face_pick_mode()
     viewer._last_hover_at = 0.0
     viewer._update_hover(2, 2)  # far corner: no geometry behind the cursor
@@ -82,7 +82,7 @@ def test_hover_misses_empty_space(qapp):
 
 def test_hover_throttled_within_min_interval(qapp):
     viewer = _viewer(qapp)
-    viewer.add_object(_box(), name="box", auto_align=False)
+    viewer.scene.add_object(_box(), name="box", auto_align=False)
     viewer.start_face_pick_mode()
     viewer._last_hover_at = 0.0
     viewer._update_hover(200, 200)

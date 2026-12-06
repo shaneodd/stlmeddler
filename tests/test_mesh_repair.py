@@ -37,7 +37,7 @@ def _as_o3d(verts: np.ndarray, faces: np.ndarray):
 
 def test_repair_fills_single_hole():
     """Removing one cube face leaves a triangular hole; repair must re-seal it."""
-    from src.mesh_ops import mesh_health, repair_mesh
+    from src.mesh_repair import mesh_health, repair_mesh
 
     verts, faces = _cube_arrays()
     broken = _as_o3d(verts, np.delete(faces, 2, axis=0))  # drop [4,5,6] -> top hole
@@ -56,14 +56,14 @@ def test_repair_splits_bowtie_holes_at_shared_vertex():
     triangular boundary loops that meet at vertex 5 - a degree-4 branch vertex.
     Repair must cap them as two separate holes and restore the closed cube.
     """
-    from src.mesh_ops import mesh_health, repair_mesh
+    from src.mesh_repair import mesh_health, repair_mesh
 
     verts, faces = _cube_arrays()
     dropped = ([4, 5, 6], [0, 1, 5])  # top + front triangles sharing vertex 5
     keep = [i for i, f in enumerate(faces) if not any((f == d).all() for d in dropped)]
     broken = _as_o3d(verts, faces[keep])
 
-    from src.mesh_ops import _boundary_loops
+    from src.mesh_repair import _boundary_loops
 
     loops = _boundary_loops(verts, faces[keep])
     assert len(loops) == 2  # split at the shared vertex, not one tangled ring
@@ -77,7 +77,8 @@ def test_repair_splits_bowtie_holes_at_shared_vertex():
 
 def test_repair_valid_mesh_is_a_no_op():
     """An already-valid mesh passes through with identical geometry."""
-    from src.mesh_ops import create_primitive, repair_mesh
+    from src.mesh_repair import repair_mesh
+    from src.primitives import create_primitive
 
     cube = create_primitive("cube", size=2.0)
     repaired = repair_mesh(cube)
@@ -87,7 +88,7 @@ def test_repair_valid_mesh_is_a_no_op():
 
 def test_repair_removes_degenerate_and_duplicate_faces():
     """Zero-area and duplicated faces are dropped while the holes get capped."""
-    from src.mesh_ops import mesh_health, repair_mesh
+    from src.mesh_repair import mesh_health, repair_mesh
 
     verts, faces = _cube_arrays()
     keep = [i for i, f in enumerate(faces) if not (f == [4, 5, 6]).all()]
@@ -106,7 +107,7 @@ def test_repair_removes_degenerate_and_duplicate_faces():
 
 
 def test_repair_empty_mesh_does_not_crash():
-    from src.mesh_ops import repair_mesh
+    from src.mesh_repair import repair_mesh
 
     empty = _as_o3d(np.empty((0, 3)), np.empty((0, 3), dtype=np.uint32))
     repaired = repair_mesh(empty)
@@ -116,7 +117,7 @@ def test_repair_empty_mesh_does_not_crash():
 
 def test_repair_flips_inverted_shell():
     """A closed but inside-out cube gets positive volume without new faces."""
-    from src.mesh_ops import mesh_health, repair_mesh
+    from src.mesh_repair import mesh_health, repair_mesh
 
     verts, faces = _cube_arrays()
     inverted = _as_o3d(verts, faces[:, ::-1])
@@ -127,3 +128,101 @@ def test_repair_flips_inverted_shell():
     report = mesh_health(repaired)
     assert report.ok, report.problems
     assert np.isclose(report.volume, 1.0)
+
+
+# --------------------------------------------------------------------- #
+# mesh_health / is_watertight (relocated from test_mesh_ops_basic.py)
+# --------------------------------------------------------------------- #
+def _broken_fixture():
+    from pathlib import Path
+
+    from src.mesh_io import load_mesh
+
+    return load_mesh(str(Path(__file__).parent / "fixtures" / "test_cube_broken.stl"))
+
+
+def test_health_valid_primitive_has_no_problems():
+    from src.mesh_repair import mesh_health
+    from src.primitives import create_primitive
+
+    report = mesh_health(create_primitive("cube", size=1.0))
+    assert report.ok
+    assert report.problems == []
+    assert report.volume > 0
+
+
+def test_health_detects_broken_fixture():
+    from src.mesh_repair import mesh_health
+
+    report = mesh_health(_broken_fixture())
+    assert not report.ok
+    assert not report.watertight
+    joined = " ".join(report.problems)
+    assert "watertight" in joined.lower()
+
+
+def test_health_counts_duplicate_and_degenerate_faces():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from src.mesh_repair import mesh_health
+
+    verts = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=float)
+    tris = np.array([[0, 1, 2], [0, 1, 2], [0, 1, 3], [0, 0, 1]])  # dup, ok, ok, degenerate
+    report = mesh_health(SimpleNamespace(vertices=verts, triangles=tris))
+    assert report.duplicate_faces == 1
+    assert report.degenerate_faces == 1
+    assert not report.ok
+
+
+def test_health_empty_mesh():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from src.mesh_repair import mesh_health
+
+    empty = SimpleNamespace(vertices=np.empty((0, 3)), triangles=np.empty((0, 3), dtype=int))
+    report = mesh_health(empty)
+    assert not report.ok
+    assert report.problems
+
+
+def test_health_components():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from src.mesh_repair import mesh_health
+
+    verts = np.array(
+        [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1],
+         [5, 0, 0], [6, 0, 0], [5, 1, 0], [5, 0, 1]], dtype=float
+    )
+    tris = np.array([[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3],
+                     [4, 5, 6], [4, 5, 7], [4, 6, 7], [5, 6, 7]])
+    report = mesh_health(SimpleNamespace(vertices=verts, triangles=tris))
+    assert report.components == 2
+
+
+def test_health_self_intersection_skip():
+    from src.mesh_repair import mesh_health
+    from src.primitives import create_primitive
+
+    cube = create_primitive("cube", size=1.0)
+    skipped = mesh_health(cube, check_self_intersections=False)
+    assert not skipped.self_intersection_checked
+    assert not skipped.self_intersecting  # neutral, not a failure
+    assert skipped.ok  # skipping must not fail an otherwise-valid mesh
+    checked = mesh_health(cube, check_self_intersections=True)
+    assert checked.self_intersection_checked
+    assert checked.ok
+
+
+def test_is_watertight_helper():
+    from src.mesh_repair import is_watertight
+    from src.primitives import create_primitive
+
+    assert is_watertight(create_primitive("cube", size=1.0))
+    assert not is_watertight(_broken_fixture())
