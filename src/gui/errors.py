@@ -4,17 +4,23 @@ Every Qt slot ends here: exceptions become typed dialogs and never
 propagate into Qt. The classifier is pure — ``exception -> severity +
 reason``, no Qt, unit-testable headless. Show glue renders exactly one
 dialog; ``@report_errors`` wraps a whole slot so its failures classify,
-display, and swallow. Named guards replace the drifted precondition
-warnings with one message each.
+display, and swallow. Named guards (``require_active_object`` /
+``require_objects``) replace the drifted precondition warnings with one
+message each.
 """
+
+from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import wraps
 from logging import getLogger
-from typing import Literal, ParamSpec
+from typing import TYPE_CHECKING, Literal, ParamSpec
 
 from PyQt5.QtWidgets import QMessageBox, QWidget
+
+if TYPE_CHECKING:
+    from .scene import SceneModel
 
 P = ParamSpec("P")
 
@@ -49,6 +55,11 @@ def classify(exc: Exception) -> ErrorReport:
     return ErrorReport("critical", reason)
 
 
+def _as_widget(parent: object) -> QWidget | None:
+    """The dialog parent: *parent* when it is a widget, else parentless."""
+    return parent if isinstance(parent, QWidget) else None
+
+
 def report_exception(
     parent: object, context: str, exc: Exception, note: str = ""
 ) -> None:
@@ -59,7 +70,7 @@ def report_exception(
     """
     report = classify(exc)
     reason = f"{report.reason}\n{note}" if note else report.reason
-    widget = parent if isinstance(parent, QWidget) else None
+    widget = _as_widget(parent)
     if report.severity == "warning":
         QMessageBox.warning(widget, context, reason)
     else:
@@ -91,3 +102,23 @@ def report_errors(
         return boundary
 
     return decorate
+
+
+# --------------------------------------------------------------------- #
+# Named precondition guards — one message per check, shared by all slots
+# --------------------------------------------------------------------- #
+def require_active_object(scene: SceneModel, parent: object) -> int | None:
+    """The active object's index, or None with one warning if nothing is selected."""
+    index = scene.active_index
+    if index < 0:
+        QMessageBox.warning(_as_widget(parent), "Warning", "Select an object first.")
+        return None
+    return index
+
+
+def require_objects(scene: SceneModel, parent: object) -> bool:
+    """True when the scene holds at least one object; one warning if not."""
+    if not scene.get_objects():
+        QMessageBox.warning(_as_widget(parent), "Warning", "Load an object first.")
+        return False
+    return True

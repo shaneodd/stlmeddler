@@ -28,7 +28,7 @@ from PyQt5.QtWidgets import (
 )
 
 from .busy import run_busy
-from .errors import report_errors
+from .errors import report_errors, require_active_object, require_objects
 from .scene import SceneModel
 from .viewer import MeshViewer
 
@@ -355,8 +355,7 @@ class MainWindow(QMainWindow):
         self._syncing = False
 
     def align_face_to_plate(self) -> None:
-        if not self.viewer.scene.get_objects():
-            QMessageBox.warning(self, "Warning", "Load an object first.")
+        if not require_objects(self.viewer.scene, self):
             return
         self.statusBar().showMessage(
             "Click a face to lay on the build plate (Esc to cancel)", 8000
@@ -364,8 +363,7 @@ class MainWindow(QMainWindow):
         self.viewer.start_face_pick_mode()
 
     def measure_distance(self) -> None:
-        if not self.viewer.scene.get_objects():
-            QMessageBox.warning(self, "Warning", "Load an object first.")
+        if not require_objects(self.viewer.scene, self):
             return
         self.statusBar().showMessage(
             "Measure mode: click two points on the model (Esc to cancel)", 8000
@@ -373,19 +371,18 @@ class MainWindow(QMainWindow):
         self.viewer.start_measure_mode()
 
     def center_on_plate(self) -> None:
-        if self.viewer.scene.active_index < 0:
-            QMessageBox.warning(self, "Warning", "Select an object first.")
+        if require_active_object(self.viewer.scene, self) is None:
             return
         self.viewer.scene.center_active_on_plate()
 
     @report_errors("Health check failed")
     def check_mesh_health(self) -> None:
-        if self.viewer.scene.active_index < 0:
-            QMessageBox.warning(self, "Warning", "Select an object first.")
+        index = require_active_object(self.viewer.scene, self)
+        if index is None:
             return
         from src.mesh_repair import mesh_health
 
-        obj = self.viewer.scene.get_objects()[self.viewer.scene.active_index]
+        obj = self.viewer.scene.get_objects()[index]
         work = obj.local_mesh()  # snapshot on the GUI thread for the worker
         report = run_busy(self, "Checking mesh health\u2026", lambda: mesh_health(work))
         # The report is the whole verdict: problems render the detail, ok decides
@@ -411,7 +408,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.No,
             )
             if answer == QMessageBox.Yes:
-                self._repair_active_object(self.viewer.scene.active_index)
+                self._repair_active_object(index)
 
     @report_errors("Automatic repair failed")
     def _repair_active_object(self, index: int) -> None:
@@ -477,8 +474,7 @@ class MainWindow(QMainWindow):
 
     @report_errors("Failed to save file")
     def save_file(self) -> None:
-        if not self.viewer.scene.get_objects():
-            QMessageBox.warning(self, "Warning", "No mesh loaded to save.")
+        if not require_objects(self.viewer.scene, self):
             return
         path, _ = QFileDialog.getSaveFileName(
             self, "Save Mesh As", "", "Mesh Files (*.stl *.obj *.3mf)"
@@ -495,8 +491,7 @@ class MainWindow(QMainWindow):
     # STEP export
     # ------------------------------------------------------------------ #
     def export_step(self) -> None:
-        if not self.viewer.scene.get_objects():
-            QMessageBox.warning(self, "Warning", "No mesh loaded to export.")
+        if not require_objects(self.viewer.scene, self):
             return
         merged = self.viewer.scene.merged_mesh()
         self._export_step_dialog(
@@ -504,9 +499,8 @@ class MainWindow(QMainWindow):
         )
 
     def export_active_step(self) -> None:
-        index = self.viewer.scene.active_index
-        if index < 0:
-            QMessageBox.warning(self, "Warning", "No active object selected.")
+        index = require_active_object(self.viewer.scene, self)
+        if index is None:
             return
         obj = self.viewer.scene.get_objects()[index]
         self._export_step_dialog(
@@ -541,9 +535,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     @report_errors("Failed to reconstruct CAD")
     def reconstruct_active_cad(self) -> None:
-        index = self.viewer.scene.active_index
-        if index < 0:
-            QMessageBox.warning(self, "Warning", "No active object selected.")
+        index = require_active_object(self.viewer.scene, self)
+        if index is None:
             return
         obj = self.viewer.scene.get_objects()[index]
         verts = self.viewer.scene.transformed_vertices(index)
@@ -610,8 +603,7 @@ class MainWindow(QMainWindow):
 
     @report_errors("Failed to save project")
     def save_project(self) -> None:
-        if not self.viewer.scene.get_objects():
-            QMessageBox.warning(self, "Warning", "No objects to save.")
+        if not require_objects(self.viewer.scene, self):
             return
         path, _ = QFileDialog.getSaveFileName(
             self, "Save Project As", "", "STL Meddler Project (*.stlproj)"
@@ -653,11 +645,10 @@ class MainWindow(QMainWindow):
 
     def _boolean_op(self, kind):
         scene = self.viewer.scene
-        if scene.active_index < 0:
-            QMessageBox.warning(self, "Warning", "Select an object first.")
+        active = require_active_object(scene, self)
+        if active is None:
             return
         objs = scene.get_objects()
-        active = scene.active_index
         others = [o.name for i, o in enumerate(objs) if i != active]
         if not others:
             QMessageBox.warning(
@@ -712,13 +703,13 @@ class MainWindow(QMainWindow):
     @report_errors("Failed to cut mesh")
     def perform_cut(self) -> None:
         scene = self.viewer.scene
-        if scene.active_index < 0:
-            QMessageBox.warning(self, "Warning", "No mesh loaded to cut.")
+        index = require_active_object(scene, self)
+        if index is None:
             return
         z_height = self.cut_z_spin.value()
         from src.mesh_boolean import cut_mesh_at_z
 
-        obj = scene.get_objects()[scene.active_index]
+        obj = scene.get_objects()[index]
         base_name = obj.name
         work = obj.world_mesh()  # snapshot on the GUI thread for the worker
         bottom, top = run_busy(
@@ -727,7 +718,7 @@ class MainWindow(QMainWindow):
 
         # Apply on the GUI thread through notifying mutators only. The
         # pieces are already world-space geometry, so no auto-align.
-        scene.remove_object(scene.active_index)
+        scene.remove_object(index)
         added: list[str] = []
         for piece, suffix in ((bottom, "_bottom"), (top, "_top")):
             if piece is not None and len(piece.vertices):

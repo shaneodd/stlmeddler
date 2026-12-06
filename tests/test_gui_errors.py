@@ -191,3 +191,55 @@ def test_exploding_slot_goes_critical_and_swallows(qapp, dialogs):
     severity, parent, title, text = dialogs[0]
     assert (severity, parent, title) == ("critical", host, "Unexpected error")
     assert text == "Failed to cut mesh: null shape"
+
+
+# --------------------------------------------------------------------- #
+# Named guards — one message per precondition
+# --------------------------------------------------------------------- #
+def _scene_with_cube():
+    import numpy as np
+
+    from src.gui.scene import SceneModel
+    from src.mesh_like import MeshArrays
+
+    scene = SceneModel()
+    cube = MeshArrays(
+        vertices=np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], float),
+        triangles=np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]),
+    )
+    scene.add_object(cube, name="cube", auto_align=False)
+    return scene
+
+
+def test_require_active_object_returns_the_index_and_stays_quiet(qapp, dialogs):
+    from src.gui.errors import require_active_object
+
+    index = require_active_object(_scene_with_cube(), None)
+
+    assert index == 0
+    assert dialogs == []
+
+
+def test_require_active_object_refuses_once_with_the_canonical_message(qapp, dialogs):
+    from src.gui.errors import require_active_object
+    from src.gui.scene import SceneModel
+
+    index = require_active_object(SceneModel(), None)
+
+    assert index is None
+    assert dialogs == [("warning", None, "Warning", "Select an object first.")]
+
+
+def test_require_objects_passes_a_loaded_scene(qapp, dialogs):
+    from src.gui.errors import require_objects
+
+    assert require_objects(_scene_with_cube(), None) is True
+    assert dialogs == []
+
+
+def test_require_objects_refuses_an_empty_scene_once(qapp, dialogs):
+    from src.gui.errors import require_objects
+    from src.gui.scene import SceneModel
+
+    assert require_objects(SceneModel(), None) is False
+    assert dialogs == [("warning", None, "Warning", "Load an object first.")]

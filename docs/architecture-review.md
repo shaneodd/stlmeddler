@@ -16,9 +16,9 @@ This is a living checklist. Tick boxes as candidates are completed; record decis
 | 5 | Narrow the review dialog to a decision | Worth exploring | **Done — folded into #1** |
 | 6 | Split mesh_ops: four contracts, one name | Worth exploring | **Done — built 2026-12-05** |
 | 7 | Make run_busy's contract mechanical | Worth exploring | **Done — built 2026-12-05** |
-| 8 | One error dialect instead of five | Worth exploring | **Design settled — 2026-12-05 (not built)** |
+| 8 | One error dialect instead of five | Worth exploring | **Done — built 2026-12-05** |
 
-**Suggested order:** 1 (+5) → 3 → 4 → 2 → 7 all built; remaining: **6 → 8**, with 8's reason-bearing-error rule woven into 6 as its interfaces are reshaped.
+**Suggested order:** 1 (+5) → 3 → 4 → 2 → 7 → 6 → 8 — all built.
 
 ---
 
@@ -221,7 +221,7 @@ Covered by Candidate 1's Review seam. Extra steps tracked there: drop `redetect_
 
 ---
 
-## Candidate 8 — One error dialect instead of five ✅ Design settled — 2026-12-05 (not built)
+## Candidate 8 — One error dialect instead of five ✅ Done — built 2026-12-05 (design settled same day)
 
 **Already earned via #1/#2/#3 (recorded so this pass doesn't re-litigate them):** reconstruction-session result union `Completed | Cancelled | Failed(reason)`; silent hole-skipping killed — `BuildResult.holes_skipped` carries per-hole reasons into the summary; ambiguous facade codes deleted with the facades (#2) — `cut_mesh_at_z` returns explicit per-half `None`s and booleans raise reason-bearing errors at the Volume gate. #6 extended the reason-bearing-error rule to the reshaped mesh interfaces without inventing an exception taxonomy. The domain-outcome half of the old rule checkbox is therefore done; what remains is the GUI boundary, settled below by grilling (round 1, all accepted).
 
@@ -236,10 +236,19 @@ Covered by Candidate 1's Review seam. Extra steps tracked there: drop `redetect_
 
 **Build steps:**
 
-- [ ] ① `src/gui/errors.py`: classifier + decorator + show glue (strict tier); convert window's 12 except blocks and review_dialog's 3 error warnings; headless tests — pure classifier cases plus a decorated-slot test asserting one dialog shown, nothing re-raised (QMessageBox monkeypatch precedent: `test_review_dialog`, `test_busy_threading`)
-- [ ] ② Guard consolidation: `require_active_object`/`require_objects` replace the ~10 drifted warnings; README/review-doc tick + build notes
+- [x] ① `src/gui/errors.py`: classifier + decorator + show glue (strict tier); convert window's 12 except blocks and review_dialog's 3 error warnings; headless tests — pure classifier cases plus a decorated-slot test asserting one dialog shown, nothing re-raised (QMessageBox monkeypatch precedent: `test_review_dialog`, `test_busy_threading`)
+- [x] ② Guard consolidation: `require_active_object`/`require_objects` replace the ~10 drifted warnings; README/review-doc tick + build notes
 
-**Files:** new `src/gui/errors.py` · consumers `window.py` (12 except blocks, ~10 guards), `review_dialog.py:256-272, 355`
+**Built 2026-12-05** (stages: ① `cfd547d`, ② this commit). Decisions taken while building, within the settled design:
+
+- **Dialog composition**: warning = title is the slot's context ("Failed to open file"), body is the reason alone; critical = uniform title "Unexpected error", body `"{context}: {reason}"` so a report still says what was being attempted. A messageless exception reports its type name instead of an empty body (pinned by test).
+- **Traceback path**: `logger.error(context, exc_info=exc)` on the critical branch — equivalent to `logging.exception` but valid outside an except block too; ERROR records reach stderr through logging's lastResort handler with zero app config. Warnings log nothing.
+- **Contexts name the user action**, matching each slot's old message prefix: "Failed to open file", "Health check failed", "Automatic repair failed", "Boolean Difference/Union failed" (the two decorated callers of `_boolean_op`, whose dynamic title dies), … `reconstruct_active_cad` takes one decorator ("Failed to reconstruct CAD") covering the whole slot; its explicit `Failed(reason)` → critical mapping stays — a domain outcome, not an exception.
+- **review_dialog**: all three warning sites route through `report_exception`; an optional `note` parameter keeps the "Keeping the previous list." copy byte-identical so the existing reviewer test still passes. `_import_snap`/`_export_snap` previously showed *any* exception as a warning — non-typed failures now correctly go critical under the dialect.
+- **Guards**: canonical messages "Select an object first." / "Load an object first."; the drifted variants ("No mesh loaded to save/export/cut", "No objects to save", "No active object selected") fold into them. The boolean "Need at least two objects" check stays hand-rolled — a unique precondition, not drift. Slots that needed the index now read `index = require_active_object(...)` and pass it downstream (`_repair_active_object(index)`, `remove_object(index)`) instead of re-reading `active_index`.
+- **Decorator shape**: `Callable[P, None]` in/out via `ParamSpec` — decorated slots are void by contract; the parent is `args[0]` (the bound widget), normalized to parentless when not a QWidget.
+
+**Files:** new `src/gui/errors.py` · consumers `window.py` (every hand-rolled except→critical block gone — 12 methods decorated, the advisory watertight-probe swallow stays by design; 11 guards named), `review_dialog.py:256-272, 355` · tests `tests/test_gui_errors.py`
 
 ---
 

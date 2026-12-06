@@ -98,6 +98,7 @@ pytest --cov=src --cov-report=term-missing
 - `tests/test_reconstruct.py` - Headless tests for scan reverse-engineering (plane/cylindrical-hole detection, nominal-diameter snapping, snap-list JSON round-trips, noise tolerance)
 - `tests/test_cad_build.py` - Headless tests for feature -> solid rebuild (nominal volumes for holed blocks, counterbores, washers, round bars, noise, fallbacks)
 - `tests/test_review_dialog.py` - Offscreen Qt tests for the feature-review dialog (override/drop, snap-list editor + JSON import/export, tuning and re-detect loop)
+- `tests/test_gui_errors.py` - Headless tests for the GUI error dialect (severity classifier, one-dialog decorator boundary, named precondition guards)
 - `tests/test_workflow.py` - End-to-end operation workflows
 
 ## Project Structure
@@ -119,6 +120,7 @@ stlmeddler/
 │   ├─ cad_build.py          # Detected features -> clean parametric-ish solid -> STEP
 │   └─ gui/                  # GUI package
 │       ├─ __init__.py       # Init for GUI subpackage
+│       ├─ errors.py         # One error dialect: severity classifier, @report_errors slots, named guards
 │       ├─ picking.py        # Pure-maths camera/ray-picking helpers (no Qt/GL)
 │       ├─ scene.py          # Pure-Python multi-object SceneModel (transforms, alignment, export)
 │       ├─ viewer.py         # OpenGL mesh viewer widget (Qt facade over SceneModel)
@@ -174,6 +176,10 @@ gui/viewer.py      MeshViewer: QOpenGLWidget facade that draws every object lit 
                    shaded (per-face normals), frames the active object by orbit
                    pivot, highlights it with a glow, and handles click-to-select,
                    face-pick mode, camera orbit/zoom. Delegates all state to SceneModel.
+       |
+gui/errors.py      One error dialect at the GUI boundary: typed severity classifier
+                   (ValueError/OSError -> warning, else critical), @report_errors
+                   slot decorator, and named precondition guards - one message each.
        |
 gui/window.py      MainWindow: Qt controller - menus, object list, transform spin boxes
                    and operation handlers. Drives the viewer; holds no geometry itself.
