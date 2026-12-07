@@ -32,9 +32,17 @@ _Avoid_: raw build, unreviewed build
 The named module (`src/ocp_kernel.py`) wrapping the Open Cascade bindings: validated booleans and primitives, mesh-to-solid construction, and STEP read/write with re-read verification. Kernel folklore — IsDone traps, validate-by-use, the write→re-read ritual — lives here once; callers cannot use a trap wrongly.
 _Avoid_: step helpers, the privates
 
+**Cut**:
+A horizontal split of a mesh at a Z height into capped top and bottom halves. A Cut is not a Boolean — it combines nothing, and an open surface is legitimate cut input.
+_Avoid_: slice, section
+
 **Volume gate**:
-The single precondition every mesh boolean and cut passes through: operands must be watertight volumes with consistent outward winding. An unusable operand is rejected with a reason — the gate never repairs silently.
+The single precondition every Boolean passes through: operands must be watertight volumes with consistent outward winding. The gate normalizes its operands, but never repairs them — an operand still unusable after normalization is rejected with a reason. Cuts are not gated.
 _Avoid_: auto-repair, watertight check (display probes are a different thing)
+
+**Normalization**:
+Making a mesh's representation canonical without changing the shape it describes: welding duplicate vertices and making winding consistently outward. Preserves geometry — never adds or removes material; winding flips are Normalization, not Repair.
+_Avoid_: repair (for gate-side cleanup), auto-fix
 
 **Repair**:
 A user-initiated act of making a mesh into a watertight printable volume. Repair never happens inside another operation; other operations reject unhealthy meshes instead of fixing them.
