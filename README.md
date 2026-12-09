@@ -59,6 +59,20 @@ pip install -e ".[dev]"   # or: pip install -r requirements.txt -r requirements-
 python src/main.py
 ```
 
+### Wayland note (COSMIC / KDE / other Wayland compositors)
+
+On native Wayland, Qt 5.15 popup menus (File, Operations, context menus) can open
+at the wrong screen position — notably on COSMIC after the Dec 2026 `cosmic-comp`
+upgrade, which mishandles Qt's `xdg-positioner` requests. The workaround is to run
+through XWayland:
+
+```bash
+QT_QPA_PLATFORM=xcb python src/main.py
+```
+
+Export `QT_QPA_PLATFORM=xcb` in your shell profile (or set it in your launcher) to
+make it permanent. This is a compositor↔Qt5 negotiation issue, not an application bug.
+
 ## Building a Stand-alone Executable
 
 To distribute the tool without requiring Python on the target machine, use **PyInstaller**:
