@@ -170,14 +170,63 @@ def test_open_action_cancel_is_silent(win, dialogs):
     assert dialogs.titles("critical") == []
 
 
-def test_open_action_non_watertight_loads_with_advisory(win, dialogs):
-    """A loadable-but-broken mesh still loads; health advice is advisory only."""
+def test_open_action_broken_mesh_asks_once_and_yes_caps(win, dialogs):
+    """Import normalises silently; open holes get one consent prompt.
+
+    Yes runs the full repair, so the object lands watertight - the old
+    contract (load broken with advice, no repair) is deliberately replaced.
+    """
+    from src.mesh_repair import is_watertight
+
+    dialogs.open_path = str(FIXTURES / "test_cube_broken.stl")
+    dialogs.question_answer = QMessageBox.Yes
+    win.open_action.trigger()
+
+    objs = win.viewer.scene.get_objects()
+    assert len(objs) == 1
+    assert len(dialogs.titles("question")) == 1  # asked once, at import
+    assert is_watertight(objs[0].local_mesh())
+    assert dialogs.titles("critical") == []
+
+
+def test_open_action_broken_mesh_no_keeps_it_open_with_advisory(win, dialogs):
+    """No declines capping: the normalised-but-open mesh loads with advice."""
+    from src.mesh_repair import is_watertight
+
+    dialogs.open_path = str(FIXTURES / "test_cube_broken.stl")
+    dialogs.question_answer = QMessageBox.No
+    win.open_action.trigger()
+
+    objs = win.viewer.scene.get_objects()
+    assert len(objs) == 1
+    assert not is_watertight(objs[0].local_mesh())  # holes stay open
+    assert "not watertight" in win.statusBar().currentMessage()
+
+
+def test_open_action_clean_mesh_never_asks(win, dialogs):
+    """A watertight file loads without any dialog or advisory."""
+    dialogs.open_path = str(FIXTURES / "test_cube.stl")
+    win.open_action.trigger()
+
+    assert len(win.viewer.scene.get_objects()) == 1
+    assert dialogs.titles("question") == []
+    assert win.statusBar().currentMessage() == ""
+
+
+def test_open_action_normalise_failure_loads_raw_mesh(win, dialogs, monkeypatch):
+    """A raising normalisation must not lose the import: raw mesh + advisory."""
+    import src.mesh_repair as mesh_repair_module
+
+    def boom(mesh):
+        raise RuntimeError("synthetic normalise failure")
+
+    monkeypatch.setattr(mesh_repair_module, "normalize_mesh", boom)
     dialogs.open_path = str(FIXTURES / "test_cube_broken.stl")
     win.open_action.trigger()
 
     assert len(win.viewer.scene.get_objects()) == 1
     assert dialogs.titles("critical") == []
-    assert "not watertight" in win.statusBar().currentMessage()
+    assert "could not be normalised" in win.statusBar().currentMessage()
 
 
 def test_export_mesh_saves_file(win, dialogs, tmp_path):

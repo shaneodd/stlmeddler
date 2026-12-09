@@ -1,0 +1,9 @@
+# Import normalizes silently; capping holes stays consented Repair
+
+Loading a mesh used to mean loading it raw: broken files landed in the scene with a status-bar warning and the user had to find Operations ▸ Check Mesh Health to fix them. `open_file` now runs the geometry-preserving subset silently on fresh imports — weld, drop degenerate/duplicate faces, unify winding (`mesh_repair.normalize_mesh`) — and asks consent once per import before anything that adds material: if open boundary loops remain, a "Cap the holes?" prompt offers `repair_mesh`. Manifold3d was considered as the load-time fixer and rejected by probe: it self-repairs only what the boolean gate already normalizes, cannot cap holes, and fails silently to an empty solid on jittered or unwelded input (ADR-0001 keeps it gate-only). Both passes show the busy dialog like every other long operation. `load_mesh` stays a faithful reader — normalization belongs to the open flow, not the IO layer — and project reload never re-normalizes, so deliberately-open Cut halves survive a save/load cycle.
+
+## Consequences
+
+- The old contract "a broken mesh loads broken with an advisory" is deliberately replaced; the rewritten import tests are the spec. Check Mesh Health stays as the diagnostic (its repair prompt is unchanged) because capping cannot fix self-intersections or non-manifold vertices — the fixture itself repairs to watertight-but-imperfect.
+- The silent pass is wrapped in try/except: any failure loads the raw mesh with a "could not be normalised" advisory. A possible future refinement — offering "import as-is with warnings" as an explicit choice — was noted and deferred.
+- The consent question can only appear on File ▸ Open. Primitives, reconstruct and booleans bypass it: they produce (or already gate on) healthy meshes.

@@ -1,7 +1,8 @@
 """Mesh health and repair on raw arrays.
 
 One verdict about a mesh's printability (:func:`mesh_health` → ``MeshHealth``),
-a fast watertight probe, and the user-initiated :func:`repair_mesh`. The
+a fast watertight probe, the geometry-preserving :func:`normalize_mesh`, and
+the user-initiated :func:`repair_mesh`. The
 backends — trimesh topology, Open3D manifold checks, mapbox-earcut cap
 triangulation — are private to this module.
 """
@@ -196,6 +197,54 @@ def mesh_health(mesh: Any, check_self_intersections: bool | None = None) -> Mesh
 # Repair
 # ---------------------------------------------------------------------- #
 
+def _weld_and_clean(verts: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Weld duplicate vertices, then drop degenerate and duplicated faces.
+
+    Shared core of :func:`normalize_mesh` and :func:`repair_mesh`; returns new
+    arrays and passes empty input through. STL files store per-face vertex
+    copies, so welding must happen before any topology analysis sees shared
+    edges.
+    """
+    if not (len(verts) and len(faces)):
+        return verts, faces
+
+    trimesh_mod = _load_trimesh()
+    welded = trimesh_mod.Trimesh(vertices=verts, faces=faces, process=False)
+    welded.merge_vertices()
+    verts = np.asarray(welded.vertices, dtype=np.float64).copy()
+    faces = np.asarray(welded.faces, dtype=np.int64).copy()
+
+    # Drop zero-area faces (they poison winding repair and boolean engines).
+    v0, v1, v2 = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
+    areas_ok = np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1) >= 1e-12
+    faces = faces[areas_ok]
+    # Drop duplicated faces: after welding they share vertex indices, so keep
+    # one of each. The surface stays closed because the surviving copy remains.
+    if len(faces):
+        _, first_of_group = np.unique(np.sort(faces, axis=1), axis=0, return_index=True)
+        faces = faces[np.sort(first_of_group)]
+    return verts, faces
+
+
+def _fix_winding(verts: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    """Unify face winding and orient the shell outward; returns new faces.
+
+    A divergence-theorem sign check flips the whole shell even when the
+    trimesh helpers abstain.
+    """
+    if not len(faces):
+        return faces
+    trimesh_mod = _load_trimesh()
+    result = trimesh_mod.Trimesh(vertices=verts, faces=faces, process=False)
+    trimesh_mod.repair.fix_normals(result)
+    faces = np.asarray(result.faces, dtype=np.int64).copy()
+    v0, v1, v2 = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
+    signed_volume = float(np.einsum("ij,ij->i", v0, np.cross(v1 - v0, v2 - v0)).sum() / 6.0)
+    if signed_volume < 0.0:
+        faces = faces[:, ::-1]
+    return faces
+
+
 def _boundary_loops(verts: np.ndarray, faces: np.ndarray) -> list[list[int]]:
     """Closed vertex loops around the open edges of a welded face array.
 
@@ -334,6 +383,27 @@ def _fill_loop(verts: np.ndarray, loop: list[int]) -> np.ndarray:
     return np.asarray(loop, dtype=np.int64)[triangles.reshape(-1, 3)]
 
 
+def normalize_mesh(mesh: MeshLike) -> MeshArrays:
+    """Normalise a mesh without moving or adding any geometry.
+
+    Welds duplicate vertices, drops degenerate (zero-area) and duplicated
+    faces, and unifies face winding so the enclosed volume is positive - the
+    geometry-preserving half of :func:`repair_mesh`, which the GUI runs
+    silently on import (see GLOSSARY "Normalization"). Open boundary holes
+    stay open: closing them adds material and belongs to Repair, which the
+    user consents to separately (see :func:`repair_mesh`).
+
+    Returns ``(vertices, triangles)`` arrays; the input is not modified.
+    """
+    verts = np.asarray(mesh.vertices, dtype=np.float64).reshape(-1, 3)
+    faces = np.asarray(mesh.triangles, dtype=np.int64).reshape(-1, 3)
+
+    verts, faces = _weld_and_clean(verts, faces)
+    if len(faces):
+        faces = _fix_winding(verts, faces)
+    return MeshArrays(verts, faces.astype(np.int64))
+
+
 def repair_mesh(mesh: MeshLike) -> MeshArrays:
     """Repair a mesh so it becomes a watertight printable volume.
 
@@ -347,43 +417,15 @@ def repair_mesh(mesh: MeshLike) -> MeshArrays:
     intersections between pre-existing triangles cannot be fixed without moving
     geometry, so they are left for manual editing (see :func:`mesh_health`).
     """
-    trimesh_mod = _load_trimesh()
-
     verts = np.asarray(mesh.vertices, dtype=np.float64).reshape(-1, 3)
     faces = np.asarray(mesh.triangles, dtype=np.int64).reshape(-1, 3)
 
+    verts, faces = _weld_and_clean(verts, faces)
     if len(verts) and len(faces):
-        # Weld duplicate vertices (STL files store per-face copies) so topology
-        # analysis sees shared edges. Same path as mesh_health/is_watertight.
-        welded = trimesh_mod.Trimesh(vertices=verts, faces=faces, process=False)
-        welded.merge_vertices()
-        verts = np.asarray(welded.vertices, dtype=np.float64).copy()
-        faces = np.asarray(welded.faces, dtype=np.int64).copy()
-
-        # Drop zero-area faces (they poison winding repair and boolean engines).
-        v0, v1, v2 = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
-        areas_ok = np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1) >= 1e-12
-        faces = faces[areas_ok]
-        # Drop duplicated faces: after welding they share vertex indices, so keep
-        # one of each. The surface stays closed because the surviving copy remains.
-        if len(faces):
-            _, first_of_group = np.unique(np.sort(faces, axis=1), axis=0, return_index=True)
-            faces = faces[np.sort(first_of_group)]
-
         caps = [_fill_loop(verts, lp) for lp in _boundary_loops(verts, faces)]
         cap_faces = [c for c in caps if len(c)]
         if cap_faces:
             faces = np.vstack([faces, *cap_faces])
-
-        # Consistent outward winding; then a divergence-theorem volume sign check
-        # so an inverted shell is flipped even when the repair helpers abstain.
-        if len(faces):
-            result = trimesh_mod.Trimesh(vertices=verts, faces=faces, process=False)
-            trimesh_mod.repair.fix_normals(result)
-            faces = np.asarray(result.faces, dtype=np.int64).copy()
-            v0, v1, v2 = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
-            signed_volume = float(np.einsum("ij,ij->i", v0, np.cross(v1 - v0, v2 - v0)).sum() / 6.0)
-            if signed_volume < 0.0:
-                faces = faces[:, ::-1]
+        faces = _fix_winding(verts, faces)
 
     return MeshArrays(verts, faces.astype(np.int64))
