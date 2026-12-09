@@ -9,6 +9,16 @@ updates:
     open-pull-requests-limit: 10
     commit-message:
       prefix: deps
+    # One grouped PR per week instead of one per package. Dependabot's
+    # lockfile edits can miss new transitive deps (see #17: importlib-metadata
+    # 10.2.0 gained lazy-importer); if a group PR fails the security job,
+    # re-lock locally and open a consolidated PR instead:
+    #   uv pip compile requirements.txt --python-version 3.12 --universal \
+    #       --generate-hashes -o requirements.lock.txt
+    groups:
+      python-deps:
+        patterns:
+          - "*"
 
   # Keeps the SHA-pinned action refs in .github/workflows up to date.
   - package-ecosystem: "github-actions"
