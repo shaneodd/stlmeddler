@@ -226,3 +226,56 @@ def test_is_watertight_helper():
 
     assert is_watertight(create_primitive("cube", size=1.0))
     assert not is_watertight(_broken_fixture())
+
+
+# --------------------------------------------------------------------- #
+# normalize_mesh (geometry-preserving half of repair)
+# --------------------------------------------------------------------- #
+def test_normalize_never_caps_holes():
+    """Open boundaries survive normalisation - capping adds material."""
+    from src.mesh_repair import mesh_health, normalize_mesh, repair_mesh
+
+    verts, faces = _cube_arrays()
+    broken = _as_o3d(verts, np.delete(faces, 2, axis=0))  # one face short
+
+    normalised = normalize_mesh(broken)
+    assert len(normalised.triangles) == 11  # nothing added...
+    assert not mesh_health(normalised).watertight  # ...and the hole stays open
+    # Contrast: Repair does seal it.
+    assert mesh_health(repair_mesh(broken)).watertight
+
+
+def test_normalize_flips_inverted_shell():
+    """An inside-out closed cube comes back outward, geometry untouched."""
+    from src.mesh_repair import mesh_health, normalize_mesh
+
+    verts, faces = _cube_arrays()
+    inverted = normalize_mesh(_as_o3d(verts, faces[:, ::-1]))
+    report = mesh_health(inverted)
+    assert report.ok, report.problems
+    assert np.isclose(report.volume, 1.0)
+    assert np.array_equal(np.sort(np.asarray(inverted.vertices), axis=0), np.sort(verts, axis=0))
+
+
+def test_normalize_drops_degenerate_and_duplicate_faces():
+    """Unusable faces are representation junk, not material: dropped silently."""
+    from src.mesh_repair import mesh_health, normalize_mesh
+
+    verts, faces = _cube_arrays()
+    junk = np.vstack([faces, faces[0], [[0, 0, 0], [0, 0, 0], [1, 0, 0]]])  # dup + degenerate
+    normalised = normalize_mesh(_as_o3d(verts, junk))
+    assert len(normalised.triangles) == 12
+    assert mesh_health(normalised).ok
+
+
+def test_normalize_fixture_welds_and_unwinds_but_stays_open():
+    """The broken STL fixture: winding fixed, vertices welded, holes untouched."""
+    from src.mesh_repair import mesh_health, normalize_mesh
+
+    raw = _broken_fixture()
+    normalised = normalize_mesh(raw)
+    report = mesh_health(normalised)
+    assert report.winding_consistent
+    assert len(normalised.vertices) < len(raw.vertices)  # per-face copies welded
+    assert len(normalised.triangles) == len(raw.triangles)  # no caps added
+    assert not report.watertight  # the open surface stays open

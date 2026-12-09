@@ -41,7 +41,7 @@ The single precondition every Boolean passes through: operands must be watertigh
 _Avoid_: auto-repair, watertight check (display probes are a different thing)
 
 **Normalization**:
-Making a mesh's representation canonical without changing the shape it describes: welding duplicate vertices and making winding consistently outward. Preserves geometry — never adds or removes material; winding flips are Normalization, not Repair.
+Making a mesh's representation canonical without changing the shape it describes: welding duplicate vertices, dropping degenerate and duplicated faces, and making winding consistently outward. Preserves geometry — never adds or removes material; winding flips are Normalization, not Repair. Performed silently on boolean operands and on import (see `repair_mesh`/`normalize_mesh`).
 _Avoid_: repair (for gate-side cleanup), auto-fix
 
 **Repair**:

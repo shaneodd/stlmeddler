@@ -8,6 +8,7 @@ its object list, selection highlight and transform spin boxes in sync by
 subscribing to scene changes — it never refreshes them by hand.
 """
 
+import contextlib
 from pathlib import Path
 
 import numpy as np
@@ -456,12 +457,52 @@ class MainWindow(QMainWindow):
         if not path:
             return
         from src.mesh_io import load_mesh
-        from src.mesh_repair import is_watertight
+        from src.mesh_repair import is_watertight, normalize_mesh, repair_mesh
 
         mesh = run_busy(
             self, f"Loading {Path(path).name}\u2026", lambda: load_mesh(path)
         )
         name = self._unique_name(Path(path).stem)
+
+        # Normalise silently on import (glossary "Normalization"): weld, drop
+        # unusable faces, unify winding - geometry-preserving, so no consent
+        # prompt is needed. A failure here must never lose the user's file,
+        # so the raw mesh is kept and only an advisory is shown.
+        try:
+            mesh = run_busy(self, f"Normalising {name}\u2026", lambda: normalize_mesh(mesh))
+        except Exception:
+            self.viewer.scene.add_object(mesh, name=name)  # STRUCTURE refreshes UI
+            self.statusBar().showMessage(
+                f"'{name}' could not be normalised - booleans may fail; run "
+                "Operations > Check Mesh Health for details", 8000,
+            )
+            return
+
+        try:
+            sealed = is_watertight(mesh)
+        except Exception:
+            sealed = True  # advisory probe only - never prompts on a broken probe
+
+        if not sealed:
+            # Capping adds material, so it is Repair, not Normalization: ask
+            # first (glossary "Repair" - user-initiated, never silent).
+            answer = QMessageBox.question(
+                self, f"Holes in {name}",
+                f"'{name}' loaded, but its surface is not a closed solid.\n\n"
+                "Cap the holes to make it watertight?\n"
+                "(Capping adds flat faces over the openings; booleans need a "
+                "watertight mesh.)",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if answer == QMessageBox.Yes:
+                # A failed repair keeps the normalised mesh; the advisory
+                # below reports the still-open surface.
+                with contextlib.suppress(Exception):
+                    mesh = run_busy(
+                        self, f"Repairing {name}\u2026", lambda: repair_mesh(mesh)
+                    )
+
         self.viewer.scene.add_object(mesh, name=name)  # STRUCTURE refreshes UI
         try:
             if not is_watertight(mesh):
