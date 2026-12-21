@@ -3,10 +3,10 @@ PyQt5>=5.15.0
 
 # 3D mesh processing
 open3d>=0.17.0
-trimesh>=4.0.0
+trimesh>=5.2.5
 
 # OpenGL rendering
-PyOpenGL>=3.1.0
+PyOpenGL>=4.0.0
 
 # Numerical computing
 numpy>=1.24.0
