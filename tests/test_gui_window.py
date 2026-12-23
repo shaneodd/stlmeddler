@@ -390,6 +390,102 @@ def test_health_requires_active(win, dialogs):
 
 
 # --------------------------------------------------------------------- #
+# Removing floating fragments
+# --------------------------------------------------------------------- #
+def _cube_with_debris():
+    """Watertight cube plus a small open patch floating far away (debris).
+
+    The patch is open and tiny relative to the cube, so it is the only
+    thing the fragment classifier flags (glossary "Floating fragment").
+    """
+    cube = make_cube()
+    verts = np.vstack(
+        [cube.vertices, [(10.0, 0.0, 0.0), (10.05, 0.0, 0.0),
+                         (10.05, 0.05, 0.0), (10.0, 0.05, 0.0)]]
+    )
+    tris = np.vstack([cube.triangles, [(8, 9, 10), (8, 10, 11)]])
+    return types.SimpleNamespace(vertices=verts, triangles=tris)
+
+
+def test_prune_fragments_requires_active(win, dialogs):
+    win.prune_fragments_action.trigger()
+    assert "Select an object first." in [
+        msg for kind, _, msg in dialogs.messages if kind == "warning"
+    ]
+
+
+def test_prune_fragments_clean_mesh_reports_none(win, dialogs):
+    """Nothing flagged means an information box, not a consent prompt."""
+    add_mesh(win, make_cube(), "Clean")
+    before = win.viewer.scene.get_objects()[0].tris.copy()
+    win.prune_fragments_action.trigger()
+    infos = dialogs.titles("information")
+    assert infos and "No floating fragments" in infos[0]
+    assert dialogs.titles("question") == []
+    assert np.array_equal(win.viewer.scene.get_objects()[0].tris, before)
+
+
+def test_prune_fragments_yes_prunes_debris(win, dialogs):
+    add_mesh(win, _cube_with_debris(), "Scruffy")
+    dialogs.question_answer = QMessageBox.Yes
+    win.prune_fragments_action.trigger()
+    asks = dialogs.titles("question")
+    assert asks and "Floating fragments in Scruffy" in asks[0]
+    assert len(win.viewer.scene.get_objects()[0].tris) == 12  # debris gone
+    assert "Removed 1 floating fragment(s)" in win.statusBar().currentMessage()
+
+
+def test_prune_fragments_no_keeps_everything(win, dialogs):
+    add_mesh(win, _cube_with_debris(), "Scruffy")
+    before = win.viewer.scene.get_objects()[0].tris.copy()
+    dialogs.question_answer = QMessageBox.No
+    win.prune_fragments_action.trigger()
+    assert dialogs.titles("question")
+    assert np.array_equal(win.viewer.scene.get_objects()[0].tris, before)
+    assert "Kept 1 floating fragment(s)" in win.statusBar().currentMessage()
+
+
+def test_open_action_offers_fragment_removal_first(win, dialogs, tmp_path):
+    """Debris prompts at import; removing it lands a clean watertight solid.
+
+    The fragment prompt precedes the hole-capping prompt, and pruning the
+    open patch makes capping unnecessary - so exactly one question is asked.
+    """
+    from src.mesh_io import save_mesh
+    from src.mesh_repair import is_watertight
+
+    path = tmp_path / "debris.stl"
+    save_mesh(_cube_with_debris(), str(path))
+    dialogs.open_path = str(path)
+    dialogs.question_answer = QMessageBox.Yes
+    win.open_action.trigger()
+    asks = dialogs.titles("question")
+    assert asks and "Floating fragments in debris" in asks[0]
+    assert len(asks) == 1  # watertight after pruning: no capping prompt
+    objs = win.viewer.scene.get_objects()
+    assert len(objs[0].tris) == 12
+    assert is_watertight(objs[0].local_mesh())
+
+
+def test_open_action_declined_fragments_stay_with_advisory(win, dialogs, tmp_path):
+    """Declining the fragment prompt leaves the open mesh loaded with advice."""
+    from src.mesh_io import save_mesh
+    from src.mesh_repair import is_watertight
+
+    path = tmp_path / "debris.stl"
+    save_mesh(_cube_with_debris(), str(path))
+    dialogs.open_path = str(path)
+    dialogs.question_answer = QMessageBox.No
+    win.open_action.trigger()
+    asks = dialogs.titles("question")
+    assert any("Floating fragments" in t for t in asks)
+    objs = win.viewer.scene.get_objects()
+    assert len(objs[0].tris) == 14  # debris kept
+    assert not is_watertight(objs[0].local_mesh())
+    assert "not watertight" in win.statusBar().currentMessage()
+
+
+# --------------------------------------------------------------------- #
 # STEP export
 # --------------------------------------------------------------------- #
 def test_export_step_scene(win, dialogs, tmp_path):

@@ -279,3 +279,191 @@ def test_normalize_fixture_welds_and_unwinds_but_stays_open():
     assert len(normalised.vertices) < len(raw.vertices)  # per-face copies welded
     assert len(normalised.triangles) == len(raw.triangles)  # no caps added
     assert not report.watertight  # the open surface stays open
+
+
+# --------------------------------------------------------------------- #
+# Floating fragments (scan debris)
+# --------------------------------------------------------------------- #
+def _open_patch(scale=0.05, offset=(10.0, 0.0, 0.0)):
+    """Two tiny triangles forming one small open piece, far from the body."""
+    verts = np.array(
+        [[0, 0, 0], [scale, 0, 0], [scale, scale, 0], [0, scale, 0]], dtype=float
+    ) + np.asarray(offset, dtype=float)
+    faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    return verts, faces
+
+
+def _joined(*parts):
+    """Concatenate (verts, faces) pairs with disjoint vertex numbering."""
+    vs, fs, off = [], [], 0
+    for v, f in parts:
+        vs.append(v)
+        fs.append(f + off)
+        off += len(v)
+    return np.vstack(vs), np.vstack(fs)
+
+
+def test_health_flags_floating_fragments():
+    """A small open piece next to the body is reported by mesh_health."""
+    from src.mesh_repair import mesh_health
+
+    verts, faces = _joined(_cube_arrays(), _open_patch())
+    report = mesh_health(_as_o3d(verts, faces), check_self_intersections=False)
+    assert report.floating_fragments == 1
+    assert report.floating_faces == 2
+    assert not report.ok
+    joined = " ".join(report.problems)
+    assert "floating fragment" in joined
+
+
+def test_find_floating_fragments_is_read_only():
+    """find() reports the candidate set but never mutates the mesh."""
+    from src.mesh_repair import find_floating_fragments
+
+    verts, faces = _joined(_cube_arrays(), _open_patch())
+    mesh = _as_o3d(verts, faces)
+    report = find_floating_fragments(mesh)
+    assert (report.fragments_removed, report.faces_removed) == (1, 2)
+    assert len(mesh.triangles) == 14  # nothing deleted
+
+
+def test_remove_floating_fragments_prunes_debris():
+    """Pruning leaves the clean body and reports what it deleted."""
+    from src.mesh_repair import mesh_health, remove_floating_fragments
+
+    verts, faces = _joined(_cube_arrays(), _open_patch())
+    out, report = remove_floating_fragments(_as_o3d(verts, faces))
+    assert (report.fragments_removed, report.faces_removed) == (1, 2)
+    assert len(out.triangles) == 12
+    report = mesh_health(out)
+    assert report.ok, report.problems
+    assert np.isclose(report.volume, 1.0)
+    # fragment vertices must not dangle unreferenced in the pruned arrays
+    assert out.triangles.ravel().max() == len(out.vertices) - 1
+
+
+def test_closed_small_solid_is_not_a_fragment():
+    """A closed solid is a deliberate separate part, even when tiny."""
+    from src.mesh_repair import find_floating_fragments, remove_floating_fragments
+
+    v, f = _cube_arrays()
+    tiny = (v * 0.01 + np.array([10.0, 0.0, 0.0]), f)  # far under the area threshold
+    verts, faces = _joined(_cube_arrays(), tiny)
+
+    mesh = _as_o3d(verts, faces)
+    assert find_floating_fragments(mesh).fragments_removed == 0
+    out, report = remove_floating_fragments(mesh)
+    assert report.fragments_removed == 0
+    # no-op passthrough: the original arrays come back untouched
+    assert np.array_equal(np.asarray(out.triangles), faces)
+
+
+def test_large_open_surface_is_kept():
+    """A big open piece (legitimate Cut output) is not scan debris."""
+    from src.mesh_repair import find_floating_fragments
+
+    big = _open_patch(scale=1.0)  # area rivals the cube itself
+    verts, faces = _joined(_cube_arrays(), big)
+    assert find_floating_fragments(_as_o3d(verts, faces)).fragments_removed == 0
+
+
+def test_repair_prunes_fragments():
+    """repair_mesh prunes debris first, so a dirty scan can come back ok."""
+    from src.mesh_repair import find_floating_fragments, mesh_health, repair_mesh
+
+    verts, faces = _joined(_cube_arrays(), _open_patch())
+    repaired = repair_mesh(_as_o3d(verts, faces))
+    assert len(repaired.triangles) == 12  # debris gone, cube intact
+    report = mesh_health(repaired)
+    assert report.ok, report.problems
+    assert find_floating_fragments(repaired).fragments_removed == 0
+
+
+def test_normalize_never_prunes_fragments():
+    """Debris removal deletes geometry, so Normalization must not do it."""
+    from src.mesh_repair import normalize_mesh
+
+    verts, faces = _joined(_cube_arrays(), _open_patch())
+    normalised = normalize_mesh(_as_o3d(verts, faces))
+    assert len(normalised.triangles) == 14  # patch survives normalisation
+
+
+# --------------------------------------------------------------------- #
+# Pinch vertices (non-manifold vertex fan split)
+# --------------------------------------------------------------------- #
+def _pinched_spheres():
+    """Two unit spheres touching at exactly one shared vertex.
+
+    Watertight and edge-manifold, but the contact vertex is a pinch: its fan
+    is two discs, not one. The spheres overlap around the contact, so the
+    self-intersection check must stay off for this fixture.
+    """
+    import trimesh
+
+    from src.mesh_like import MeshArrays
+
+    a = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+    b = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+    pa = a.vertices[np.argmax(a.vertices[:, 2])]
+    pb = b.vertices[np.argmin(b.vertices[:, 2])]
+    b.apply_translation(pa - pb)  # b's bottom pole lands exactly on a's top
+    both = trimesh.util.concatenate([a, b])
+    both.merge_vertices()  # welds the poles into a single pinch vertex
+    return MeshArrays(
+        vertices=np.asarray(both.vertices, dtype=np.float64),
+        triangles=np.asarray(both.faces, dtype=np.int64),
+    )
+
+
+def test_repair_splits_pinch_vertex_and_survives_reweld():
+    """The fan split must beat every later weld, or it never took effect."""
+    from src.mesh_repair import mesh_health, normalize_mesh, repair_mesh
+
+    mesh = _pinched_spheres()
+    before = mesh_health(mesh, check_self_intersections=False)
+    assert before.watertight
+    assert not before.vertex_manifold  # sanity: the pinch is real
+
+    repaired = repair_mesh(mesh)
+    after = mesh_health(repaired, check_self_intersections=False)
+    assert after.ok, after.problems
+    # exact-duplicate split copies would fuse straight back into the pinch,
+    # so the fix must still show after another weld pass:
+    again = normalize_mesh(repaired)
+    assert mesh_health(again, check_self_intersections=False).vertex_manifold
+
+
+# --------------------------------------------------------------------- #
+# MeshLike shape guard
+# --------------------------------------------------------------------- #
+def test_raw_trimesh_operand_is_refused():
+    """trimesh.Trimesh.triangles are corner coordinates, not indices.
+
+    An int cast would silently scramble them into a garbage mesh, so every
+    repair-module verb must raise instead of corrupting the input.
+    """
+    import pytest
+    import trimesh
+
+    from src.mesh_repair import (
+        find_floating_fragments,
+        is_watertight,
+        mesh_health,
+        normalize_mesh,
+        remove_floating_fragments,
+        repair_mesh,
+    )
+
+    tm = trimesh.creation.box()
+    assert tm.triangles.shape == (12, 3, 3)  # the dangerous representation
+    for fn in (
+        is_watertight,
+        mesh_health,
+        find_floating_fragments,
+        remove_floating_fragments,
+        normalize_mesh,
+        repair_mesh,
+    ):
+        with pytest.raises(TypeError, match="integer face indices"):
+            fn(tm)
+        assert len(tm.triangles) == 12  # input left intact

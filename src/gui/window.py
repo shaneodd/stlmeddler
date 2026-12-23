@@ -216,6 +216,13 @@ class MainWindow(QMainWindow):
         )
         self.health_action.triggered.connect(self.check_mesh_health)
 
+        self.prune_fragments_action = QAction("Remove Floating Fragments...", self)
+        self.prune_fragments_action.setStatusTip(
+            "Delete small open pieces detached from the main body (scan debris); "
+            "closed solids and large open surfaces are kept"
+        )
+        self.prune_fragments_action.triggered.connect(self.remove_fragments)
+
         self.measure_action = QAction("Measure Distance", self)
         self.measure_action.setStatusTip(
             "Click two points on the model to read the distance between them"
@@ -244,6 +251,7 @@ class MainWindow(QMainWindow):
         ops_menu.addSeparator()
         ops_menu.addAction(self.measure_action)
         ops_menu.addAction(self.health_action)
+        ops_menu.addAction(self.prune_fragments_action)
 
     # ------------------------------------------------------------------ #
     # Object list <-> viewer sync
@@ -403,7 +411,8 @@ class MainWindow(QMainWindow):
                 self, f"Mesh Health - {obj.name}",
                 "This mesh has problems:\n" + detail + "\n\n" + body
                 + "\n\nAttempt automatic repair?\n"
-                  "(Welds vertices, removes degenerate/duplicate faces and caps holes;\n"
+                  "(Welds vertices, removes degenerate/duplicate faces and floating\n"
+                  "fragments, caps holes and splits pinched vertices;\n"
                   "self-intersections between existing faces need manual editing.)",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
@@ -448,6 +457,58 @@ class MainWindow(QMainWindow):
                 + remaining,
             )
 
+    @report_errors("Removing floating fragments failed")
+    def remove_fragments(self) -> None:
+        """Delete small open pieces detached from the active object's body.
+
+        Removal deletes geometry, so it is Repair (glossary "Repair"): the
+        candidate set is computed first, but nothing is applied until the
+        user confirms. Closed separate solids and large open surfaces are
+        never flagged, so intentional geometry survives the scan.
+        """
+        index = require_active_object(self.viewer.scene, self)
+        if index is None:
+            return
+        from src.mesh_repair import remove_floating_fragments
+
+        obj = self.viewer.scene.get_objects()[index]
+        work = obj.local_mesh()  # snapshot on the GUI thread for the worker
+        pruned, report = run_busy(
+            self, "Searching for floating fragments\u2026",
+            lambda: remove_floating_fragments(work),
+        )
+        if report.fragments_removed == 0:
+            QMessageBox.information(
+                self, f"No floating fragments - {obj.name}",
+                "No small open pieces detached from the main body were found.\n"
+                "The mesh was left unchanged.",
+            )
+            return
+        answer = QMessageBox.question(
+            self, f"Floating fragments in {obj.name}",
+            f"{report.fragments_removed} floating fragment(s) found: small open "
+            f"pieces detached from the main body ({report.faces_removed} face(s)).\n\n"
+            "Remove them?\n"
+            "(Closed separate solids and large open surfaces are kept.)",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if answer != QMessageBox.Yes:
+            self.statusBar().showMessage(
+                f"Kept {report.fragments_removed} floating fragment(s) in "
+                f"'{obj.name}'", 8000,
+            )
+            return
+        self.viewer.scene.set_object_geometry(
+            index,
+            np.asarray(pruned.vertices).copy(),
+            np.asarray(pruned.triangles).copy(),
+        )
+        self.statusBar().showMessage(
+            f"Removed {report.fragments_removed} floating fragment(s) from "
+            f"'{obj.name}'", 8000,
+        )
+
     # ------------------------------------------------------------------ #
     # File operations
     # ------------------------------------------------------------------ #
@@ -457,7 +518,12 @@ class MainWindow(QMainWindow):
         if not path:
             return
         from src.mesh_io import load_mesh
-        from src.mesh_repair import is_watertight, normalize_mesh, repair_mesh
+        from src.mesh_repair import (
+            is_watertight,
+            normalize_mesh,
+            remove_floating_fragments,
+            repair_mesh,
+        )
 
         mesh = run_busy(
             self, f"Loading {Path(path).name}\u2026", lambda: load_mesh(path)
@@ -477,6 +543,30 @@ class MainWindow(QMainWindow):
                 "Operations > Check Mesh Health for details", 8000,
             )
             return
+
+        # Floating scan debris is a Repair, not Normalization: the candidate
+        # set is computed (nothing applied yet), then removal asks first - the
+        # same consent rule as hole capping below (glossary "Repair"). A
+        # single-piece mesh is never flagged, so clean files see no prompt.
+        try:
+            pruned, frag_report = run_busy(
+                self, f"Checking {name} for floating fragments\u2026",
+                lambda: remove_floating_fragments(mesh),
+            )
+        except Exception:
+            pruned, frag_report = None, None  # advisory probe only
+        if frag_report is not None and frag_report.fragments_removed:
+            answer = QMessageBox.question(
+                self, f"Floating fragments in {name}",
+                f"'{name}' contains {frag_report.fragments_removed} floating "
+                f"fragment(s): small open pieces detached from the main body "
+                f"({frag_report.faces_removed} face(s)).\n\nRemove them?\n"
+                "(Closed separate solids and large open surfaces are kept.)",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if answer == QMessageBox.Yes:
+                mesh = pruned
 
         try:
             sealed = is_watertight(mesh)
