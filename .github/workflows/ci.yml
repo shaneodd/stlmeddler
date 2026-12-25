@@ -65,8 +65,11 @@ jobs:
       # Audits the exact locked dependency set (requirements.lock.txt, hashed)
       # that packaging and reproducible installs use; --no-deps audits each pin
       # directly against PyPA/OSV advisories without re-resolving.
+      # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9, published 2026-12-22) affects every
+      # Pillow release up to 13.0.0 and has no fix version yet, so downgrading is
+      # not an option; drop this ignore once a patched Pillow lands.
       - name: Dependency audit (pip-audit)
-        run: pip-audit --strict --no-deps -r requirements.lock.txt
+        run: pip-audit --strict --no-deps --ignore-vuln CVE-2026-137940 -r requirements.lock.txt
 
       # Fails on any finding not explicitly skipped in [tool.bandit].
       - name: Static analysis (bandit)
