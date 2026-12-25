@@ -45,5 +45,13 @@ Making a mesh's representation canonical without changing the shape it describes
 _Avoid_: repair (for gate-side cleanup), auto-fix
 
 **Repair**:
-A user-initiated act of making a mesh into a watertight printable volume. Repair never happens inside another operation; other operations reject unhealthy meshes instead of fixing them.
+A user-initiated act of making a mesh into a watertight printable volume. Repair never happens inside another operation; other operations reject unhealthy meshes instead of fixing them. The automatic repair (`repair_mesh`) welds vertices, removes degenerate and duplicate faces, prunes floating fragments, caps holes, splits pinch vertices and unifies winding — every step that adds or removes geometry happens only under this consent umbrella (see `docs/adr/0002-import-normalizes-hole-capping-stays-consented.md`).
 _Avoid_: auto-fix, silent repair
+
+**Floating fragment**:
+A connected component of a scan mesh that is open and tiny relative to the whole (below 0.2% of total surface area): scan debris detached from the main body. Closed separate solids and large open surfaces are never fragments, so a Cut's open halves and intentional separate parts survive. Detection (`find_floating_fragments`) is read-only; removal (`remove_floating_fragments`) deletes geometry and is a Repair — consented, never silent on import.
+_Avoid_: debris, noise component, islands
+
+**Pinch vertex**:
+A vertex where two otherwise-separate closed surfaces touch at a single point — the mesh stays watertight but is not vertex-manifold, so booleans can mishandle it. Automatic repair splits each pinch into two vertices offset by a microscopic distance (1e-6) so the split survives re-welding; the offset keeps the split durable at the cost of a geometrically negligible displacement, which only consented Repair may do.
+_Avoid_: non-manifold vertex (too broad), bowtie
