@@ -229,6 +229,116 @@ def test_open_action_normalise_failure_loads_raw_mesh(win, dialogs, monkeypatch)
     assert "could not be normalised" in win.statusBar().currentMessage()
 
 
+# --------------------------------------------------------------------- #
+# Multi-part import: detect separate solids, offer to split
+# --------------------------------------------------------------------- #
+def _sphere_stl(tmp_path, name, open_holes=False):
+    """Two separated watertight spheres (320+ faces each) packed into one STL.
+
+    Written via trimesh, so the file stores raw per-face vertices exactly like
+    a CAD export; the loader's normalisation welds them back together.
+    """
+    import trimesh
+
+    big = trimesh.creation.icosphere(subdivisions=3, radius=6.0)
+    big.apply_translation((30.0, 0.0, 6.0))
+    small = trimesh.creation.icosphere(subdivisions=2, radius=3.0)
+    small.apply_translation((-20.0, 12.0, 3.0))
+    if open_holes:  # punch openings so the capping prompt precedes the split one
+        for shell in (big, small):
+            shell.update_faces([i >= 5 for i in range(len(shell.faces))])
+        assert not big.is_watertight
+    path = tmp_path / name
+    trimesh.util.concatenate([big, small]).export(str(path), file_type="stl")
+    return path
+
+
+def test_open_multi_part_yes_splits_into_named_siblings(win, dialogs, tmp_path):
+    dialogs.open_path = str(_sphere_stl(tmp_path, "two_up.stl"))
+    dialogs.question_answer = QMessageBox.Yes
+    win.open_action.trigger()
+
+    objs = win.viewer.scene.get_objects()
+    assert [o.name for o in objs] == ["two_up 1", "two_up 2"]
+    # Largest part first, and it is the one left active.
+    assert len(objs[0].tris) > len(objs[1].tris)
+    assert win.viewer.scene.active_index == 0
+    assert "Split 'two_up' into 2 objects" in win.statusBar().currentMessage()
+
+    # Relative placement survives: one group offset moves both parts alike,
+    # so the authored 50-unit x / 12-unit y separation between centres holds.
+    ca = objs[0].local_mesh().vertices.mean(axis=0)
+    cb = objs[1].local_mesh().vertices.mean(axis=0)
+    np.testing.assert_allclose(np.abs(ca[:2] - cb[:2]), [50.0, 12.0], atol=1e-6)
+
+
+def test_open_multi_part_declined_loads_single_object(win, dialogs, tmp_path):
+    dialogs.open_path = str(_sphere_stl(tmp_path, "two_up.stl"))
+    dialogs.question_answer = QMessageBox.No
+    win.open_action.trigger()
+
+    objs = win.viewer.scene.get_objects()
+    assert len(objs) == 1
+    assert objs[0].name == "two_up"
+    # Kept whole: both shells' faces (1280 + 320) are in the single object.
+    assert len(objs[0].tris) == 1600
+
+
+def test_open_multi_part_split_asks_after_the_capping_prompt(win, dialogs, tmp_path):
+    """Open surfaces ask about capping first, then about parts: normalisation
+    flows into Repair consent, and the split decision comes last (ADR-0002)."""
+    dialogs.open_path = str(_sphere_stl(tmp_path, "busy.stl", open_holes=True))
+    dialogs.question_answer = QMessageBox.Yes
+    win.open_action.trigger()
+
+    titles = dialogs.titles("question")
+    assert titles == ["Holes in busy", "Multiple parts in busy"]
+    assert len(win.viewer.scene.get_objects()) == 2
+
+
+def test_open_clean_single_part_mesh_offers_no_split(win, dialogs):
+    dialogs.open_path = str(FIXTURES / "test_cube.stl")
+    dialogs.question_answer = QMessageBox.Yes  # would accept a split if asked
+    win.open_action.trigger()
+
+    objs = win.viewer.scene.get_objects()
+    assert len(objs) == 1
+    assert objs[0].name == "test_cube"
+    assert dialogs.titles("question") == []
+
+
+def test_split_parts_export_merged_stl(win, dialogs, tmp_path):
+    """Split siblings export back out as one merged STL without complaint."""
+    dialogs.open_path = str(_sphere_stl(tmp_path, "two_up.stl"))
+    dialogs.question_answer = QMessageBox.Yes
+    win.open_action.trigger()
+    assert len(win.viewer.scene.get_objects()) == 2
+
+    out = tmp_path / "out.stl"
+    dialogs.save_path = str(out)
+    win.save_action.trigger()
+
+    assert out.exists() and out.stat().st_size > 0
+    assert dialogs.titles("critical") == []
+
+
+def test_split_parts_project_roundtrip(win, dialogs, tmp_path):
+    dialogs.open_path = str(_sphere_stl(tmp_path, "two_up.stl"))
+    dialogs.question_answer = QMessageBox.Yes
+    win.open_action.trigger()
+
+    project = tmp_path / "proj.stlproj"
+    dialogs.save_path = str(project)
+    win.project_save_action.trigger()
+    assert project.exists()
+
+    win.viewer.scene.replace_all([], -1)
+    dialogs.open_path = str(project)
+    win.project_open_action.trigger()
+
+    assert [o.name for o in win.viewer.scene.get_objects()] == ["two_up 1", "two_up 2"]
+
+
 def test_export_mesh_saves_file(win, dialogs, tmp_path):
     add_mesh(win, make_cube(), "Cube")
     out = tmp_path / "out.stl"

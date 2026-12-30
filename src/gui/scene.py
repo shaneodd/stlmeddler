@@ -311,21 +311,33 @@ class SceneModel:
     # Object management
     # ------------------------------------------------------------------ #
     def add_object(
-        self, mesh: MeshLike, name: str | None = None, auto_align: bool = True
+        self,
+        mesh: MeshLike,
+        name: str | None = None,
+        auto_align: bool = True,
+        translation: tuple[float, float, float] | None = None,
     ) -> int:
         """Add a mesh-like object (anything with vertex/triangle arrays) as an
-        independent object and make it active. Returns index."""
+        independent object and make it active. Returns index.
+
+        ``translation`` is an explicit initial (x, y, z) offset that replaces
+        the per-object auto-alignment; it lets a caller place a group of parts
+        with one shared offset so their relative placement survives import.
+        """
         if not hasattr(mesh, "vertices") or not hasattr(mesh, "triangles"):
             raise TypeError("Expected a mesh object with vertices and triangles attributes")
         verts = np.asarray(mesh.vertices).copy()
         tris = np.asarray(mesh.triangles).copy()
 
-        trans_x = trans_y = trans_z = 0.0
-        if auto_align and verts.size:
-            centroid = verts.mean(axis=0)
-            min_z = float(verts[:, 2].min())
-            trans_x, trans_y = -float(centroid[0]), -float(centroid[1])
-            trans_z = -min_z
+        if translation is not None:
+            trans_x, trans_y, trans_z = (float(t) for t in translation)
+        else:
+            trans_x = trans_y = trans_z = 0.0
+            if auto_align and verts.size:
+                centroid = verts.mean(axis=0)
+                min_z = float(verts[:, 2].min())
+                trans_x, trans_y = -float(centroid[0]), -float(centroid[1])
+                trans_z = -min_z
 
         final_name = name or f"object_{len(self.objects)}"
         obj = SceneObject(

@@ -524,6 +524,7 @@ class MainWindow(QMainWindow):
             remove_floating_fragments,
             repair_mesh,
         )
+        from src.mesh_split import DEFAULT_MIN_TRIANGLES, split_components
 
         mesh = run_busy(
             self, f"Loading {Path(path).name}\u2026", lambda: load_mesh(path)
@@ -593,6 +594,21 @@ class MainWindow(QMainWindow):
                         self, f"Repairing {name}\u2026", lambda: repair_mesh(mesh)
                     )
 
+        # Several independent solids packed into one file is common; splitting
+        # changes how the file enters the scene, so it asks first. A failed
+        # probe only costs the offer - the mesh still loads whole.
+        try:
+            split = run_busy(
+                self, f"Checking {name} for separate parts\u2026",
+                lambda: split_components(mesh),
+            )
+        except Exception:
+            split = None  # advisory probe only
+
+        if split is not None and not split.single and self._ask_split_parts(name, split):
+            self._add_split_parts(name, split)
+            return
+
         self.viewer.scene.add_object(mesh, name=name)  # STRUCTURE refreshes UI
         try:
             if not is_watertight(mesh):
@@ -602,6 +618,56 @@ class MainWindow(QMainWindow):
                 )
         except Exception:
             pass  # advisory probe only — never blocks a successful load
+
+    def _ask_split_parts(self, name: str, split) -> bool:
+        """Offer to split a multi-part mesh; True when the user accepts."""
+        n = len(split.parts)
+        listing = "\n".join(
+            f"  Part {i}: {len(p.triangles):,} triangles"
+            for i, p in enumerate(split.parts, 1)
+        )
+        debris = (
+            f"{split.dropped} tiny fragment(s) under {DEFAULT_MIN_TRIANGLES} "
+            "triangles will be discarded.\n\n"
+            if split.dropped
+            else ""
+        )
+        answer = QMessageBox.question(
+            self, f"Multiple parts in {name}",
+            f"'{name}' contains {n} separate parts:\n\n{listing}\n\n{debris}"
+            f"Split into {n} objects?\n"
+            "(Parts keep their relative placement.)",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        return answer == QMessageBox.Yes
+
+    def _add_split_parts(self, name: str, split) -> None:
+        """Add the split parts as flat scene siblings, named ``name 1..N``.
+
+        One group-level offset centers the whole assembly the way a single
+        object would be centered; every part shares it, so their relative
+        placement survives. The largest part (first) becomes active.
+        """
+        all_verts = np.concatenate([p.vertices for p in split.parts])
+        centroid = all_verts.mean(axis=0)
+        offset = (
+            -float(centroid[0]),
+            -float(centroid[1]),
+            -float(all_verts[:, 2].min()),
+        )
+        stem = name
+        first = len(self.viewer.scene.objects)
+        for i, part in enumerate(split.parts, 1):
+            self.viewer.scene.add_object(
+                part,
+                name=self._unique_name(f"{stem} {i}"),
+                translation=offset,
+            )
+        self.viewer.scene.set_active(first)
+        self.statusBar().showMessage(
+            f"Split '{stem}' into {len(split.parts)} objects", 5000,
+        )
 
     @report_errors("Failed to save file")
     def save_file(self) -> None:

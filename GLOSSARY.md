@@ -52,6 +52,10 @@ _Avoid_: auto-fix, silent repair
 A connected component of a scan mesh that is open and tiny relative to the whole (below 0.2% of total surface area): scan debris detached from the main body. Closed separate solids and large open surfaces are never fragments, so a Cut's open halves and intentional separate parts survive. Detection (`find_floating_fragments`) is read-only; removal (`remove_floating_fragments`) deletes geometry and is a Repair — consented, never silent on import.
 _Avoid_: debris, noise component, islands
 
+**Separate part**:
+A connected component of a mesh file that is a solid in its own right — distinct from a Floating fragment by size (≥100 triangles, the split threshold). Import probes for them after normalization (`split_components`: weld vertices, then connected components) and, when a file packs two or more, offers to split it into scene siblings named `<file> 1…N`, largest first, sharing one group offset so relative placement survives. Declining loads the file whole; the probe is advisory — its failure only removes the offer.
+_Avoid_: object (a Part becomes Objects only after a consented split), multi-mesh
+
 **Pinch vertex**:
 A vertex where two otherwise-separate closed surfaces touch at a single point — the mesh stays watertight but is not vertex-manifold, so booleans can mishandle it. Automatic repair splits each pinch into two vertices offset by a microscopic distance (1e-6) so the split survives re-welding; the offset keeps the split durable at the cost of a geometrically negligible displacement, which only consented Repair may do.
 _Avoid_: non-manifold vertex (too broad), bowtie
