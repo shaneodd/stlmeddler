@@ -524,7 +524,7 @@ class MainWindow(QMainWindow):
             remove_floating_fragments,
             repair_mesh,
         )
-        from src.mesh_split import DEFAULT_MIN_TRIANGLES, split_components
+        from src.mesh_split import split_components
 
         mesh = run_busy(
             self, f"Loading {Path(path).name}\u2026", lambda: load_mesh(path)
@@ -627,7 +627,7 @@ class MainWindow(QMainWindow):
             for i, p in enumerate(split.parts, 1)
         )
         debris = (
-            f"{split.dropped} tiny fragment(s) under {DEFAULT_MIN_TRIANGLES} "
+            f"{split.dropped} tiny fragment(s) under {split.min_triangles} "
             "triangles will be discarded.\n\n"
             if split.dropped
             else ""

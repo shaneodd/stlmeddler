@@ -76,14 +76,15 @@ def dialogs(monkeypatch):
     monkeypatch.setattr(QMessageBox, "information", record("information", QMessageBox.Ok))
     monkeypatch.setattr(QMessageBox, "warning", record("warning", QMessageBox.Ok))
     monkeypatch.setattr(QMessageBox, "critical", record("critical", QMessageBox.Ok))
-    monkeypatch.setattr(
-        QMessageBox,
-        "question",
-        staticmethod(
-            lambda *a, **k: ctl.messages.append(("question", a[1] if len(a) > 1 else "", ""))
-            or ctl.question_answer
-        ),
-    )
+    def fake_question(*args, **kwargs):
+        # Record the body too: prompts whose text is built conditionally
+        # (like the split prompt's debris line) must be exercised end-to-end.
+        title = args[1] if len(args) > 1 else ""
+        text = args[2] if len(args) > 2 else ""
+        ctl.messages.append(("question", title, text))
+        return ctl.question_answer
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(fake_question))
     monkeypatch.setattr(
         QFileDialog,
         "getOpenFileName",
@@ -232,11 +233,13 @@ def test_open_action_normalise_failure_loads_raw_mesh(win, dialogs, monkeypatch)
 # --------------------------------------------------------------------- #
 # Multi-part import: detect separate solids, offer to split
 # --------------------------------------------------------------------- #
-def _sphere_stl(tmp_path, name, open_holes=False):
+def _sphere_stl(tmp_path, name, open_holes=False, debris=False):
     """Two separated watertight spheres (320+ faces each) packed into one STL.
 
     Written via trimesh, so the file stores raw per-face vertices exactly like
     a CAD export; the loader's normalisation welds them back together.
+    ``debris=True`` adds a 20-face micro sphere: sub-threshold scan junk that
+    a split discards (and the prompt must disclose).
     """
     import trimesh
 
@@ -244,12 +247,17 @@ def _sphere_stl(tmp_path, name, open_holes=False):
     big.apply_translation((30.0, 0.0, 6.0))
     small = trimesh.creation.icosphere(subdivisions=2, radius=3.0)
     small.apply_translation((-20.0, 12.0, 3.0))
+    shells = [big, small]
     if open_holes:  # punch openings so the capping prompt precedes the split one
         for shell in (big, small):
             shell.update_faces([i >= 5 for i in range(len(shell.faces))])
         assert not big.is_watertight
+    if debris:
+        junk = trimesh.creation.icosphere(subdivisions=0, radius=0.5)
+        junk.apply_translation((0.0, 40.0, 0.5))
+        shells.append(junk)
     path = tmp_path / name
-    trimesh.util.concatenate([big, small]).export(str(path), file_type="stl")
+    trimesh.util.concatenate(shells).export(str(path), file_type="stl")
     return path
 
 
@@ -282,6 +290,42 @@ def test_open_multi_part_declined_loads_single_object(win, dialogs, tmp_path):
     assert objs[0].name == "two_up"
     # Kept whole: both shells' faces (1280 + 320) are in the single object.
     assert len(objs[0].tris) == 1600
+
+
+def test_open_multi_part_with_debris_prompts_and_drops_junk(win, dialogs, tmp_path):
+    """Sub-threshold fragments must not break the split prompt.
+
+    Regression: the prompt's debris line once referenced a name that was only
+    in scope inside open_file, so any real-world file with scan junk aborted
+    the whole import with a NameError."""
+    dialogs.open_path = str(_sphere_stl(tmp_path, "scan_two_up.stl", debris=True))
+    dialogs.question_answer = QMessageBox.Yes
+    win.open_action.trigger()
+
+    assert dialogs.titles("critical") == []
+    objs = win.viewer.scene.get_objects()
+    assert [o.name for o in objs] == ["scan_two_up 1", "scan_two_up 2"]
+    # The 20-face blob is disclosed in the prompt and dropped from the scene.
+    prompts = [m for kind, _, m in dialogs.messages if kind == "question"]
+    assert "1 tiny fragment(s) under 100 triangles will be discarded" in prompts[0]
+    assert sum(len(o.tris) for o in objs) == 1600
+
+
+def test_open_split_probe_failure_still_loads_whole(win, dialogs, tmp_path, monkeypatch):
+    """Detection is advisory: a crashing probe only removes the offer."""
+
+    def raiser(*args, **kwargs):
+        raise RuntimeError("synthetic split probe failure")
+
+    monkeypatch.setattr("src.mesh_split.split_components", raiser)
+    dialogs.open_path = str(_sphere_stl(tmp_path, "two_up.stl"))
+    win.open_action.trigger()
+
+    assert dialogs.titles("critical") == []
+    assert dialogs.titles("question") == []  # no split prompt was possible
+    objs = win.viewer.scene.get_objects()
+    assert len(objs) == 1
+    assert len(objs[0].tris) == 1600  # both shells kept whole
 
 
 def test_open_multi_part_split_asks_after_the_capping_prompt(win, dialogs, tmp_path):

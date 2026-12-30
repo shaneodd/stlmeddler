@@ -192,3 +192,4 @@ def test_min_triangles_threshold_is_honoured():
     assert [len(p.triangles) for p in res.parts] == [1280]
     assert res.dropped == 1
     assert res.single  # only one qualifier left: nothing to split
+    assert res.min_triangles == 1000  # the result carries the threshold it cut at

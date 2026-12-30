@@ -40,11 +40,13 @@ class SplitResult:
     largest first, each a :class:`~src.mesh_like.MeshArrays` in the original
     coordinates. ``dropped`` counts the smaller components (scan debris) that
     were left out. ``single`` means no split is needed: the mesh holds at most
-    one qualifying part.
+    one qualifying part. ``min_triangles`` is the threshold that produced this
+    result, so callers describing ``dropped`` quote the number actually used.
     """
 
     parts: list[MeshArrays]
     dropped: int
+    min_triangles: int = DEFAULT_MIN_TRIANGLES
 
     @property
     def single(self) -> bool:
@@ -96,4 +98,4 @@ def split_components(
                 triangles=np.asarray(comp.faces, dtype=np.int64),
             )
         )
-    return SplitResult(parts=parts, dropped=dropped)
+    return SplitResult(parts=parts, dropped=dropped, min_triangles=min_triangles)
