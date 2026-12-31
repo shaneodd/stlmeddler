@@ -15,6 +15,15 @@ updates:
     # re-lock locally and open a consolidated PR instead:
     #   uv pip compile requirements.txt --python-version 3.12 --universal \
     #       --generate-hashes -o requirements.lock.txt
+    # Versions dependabot must not propose (both caused group PR #34 to fail):
+    # - vtk >= 9.7 conflicts with cadquery-ocp, which pins vtk == 9.6.2.
+    # - pyqt5 5.15.12 segfaults on QApplication creation offscreen (see the
+    #   note in requirements.txt); 5.15.13 is the fixed release.
+    ignore:
+      - dependency-name: "vtk"
+        versions: [">= 9.7"]
+      - dependency-name: "pyqt5"
+        versions: ["5.15.12"]
     groups:
       python-deps:
         patterns:
