@@ -18,6 +18,7 @@ import numpy as np
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QLabel, QOpenGLWidget
 
+from . import theme
 from .camera import CameraState, clamp_zoom, plate_metrics
 from .picking import Measurement, screen_to_world_ray, snap_to_vertex
 from .scene import SceneChange, SceneModel
@@ -73,10 +74,7 @@ class MeshViewer(QOpenGLWidget):
             "Click a face on the model to place it on the plate  \u00b7  Esc to cancel", self
         )
         self._help_label.setAlignment(Qt.AlignCenter)
-        self._help_label.setStyleSheet(
-            "background-color: rgba(20, 20, 20, 190); color: white;"
-            "padding: 6px 14px; border-radius: 8px;"
-        )
+        self._help_label.setObjectName("helpOverlay")
         self._help_label.hide()
 
     # ------------------------------------------------------------------ #
@@ -371,7 +369,7 @@ class MeshViewer(QOpenGLWidget):
         g = self._gl
         g["glEnable"](g["GL_DEPTH_TEST"])
         g["glDisable"](g["GL_CULL_FACE"])  # see all faces incl. inside-out caps
-        g["glClearColor"](0.2, 0.2, 0.2, 1.0)
+        g["glClearColor"](*theme.GL_VIEWPORT_CLEAR)
 
         # Fixed-function lighting: a head key light plus an angled fill light so
         # faces are distinguishable from any camera angle.
@@ -434,7 +432,7 @@ class MeshViewer(QOpenGLWidget):
         g["glEnableClientState"](g["GL_VERTEX_ARRAY"])
         g["glEnableClientState"](g["GL_NORMAL_ARRAY"])
         no_emission = (0.0, 0.0, 0.0, 1.0)
-        glow = (0.12, 0.12, 0.12, 1.0)
+        glow = theme.GL_ACTIVE_GLOW
         for i, obj in enumerate(self.scene.objects):
             if obj.tris.size == 0 or obj.verts.size == 0:
                 continue
@@ -489,12 +487,12 @@ class MeshViewer(QOpenGLWidget):
             glDisable(GL_DEPTH_TEST)  # measurement stays visible through the model
             glEnable(GL_LINES)
             if b is not None:
-                glColor3f(1.0, 0.85, 0.2)
+                glColor3f(*theme.GL_ACCENT[:3])
                 glBegin(GL_LINES)
                 glVertex3f(*a)
                 glVertex3f(*b)
                 glEnd()
-            glColor3f(1.0, 0.35, 0.1)
+            glColor3f(*theme.GL_TEXT[:3])
             glBegin(GL_LINES)
             for point in (a, b):
                 if point is None:
@@ -546,13 +544,13 @@ class MeshViewer(QOpenGLWidget):
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
             glEnable(GL_POLYGON_OFFSET_FILL)
             glPolygonOffset(-1.0, -1.0)  # nudge toward camera to avoid z-fighting
-            glColor4f(1.0, 0.8, 0.2, 0.4)
+            glColor4f(*theme.gl(theme.ACCENT, 0.35))
             glBegin(GL_TRIANGLES)
             for k in range(3):
                 glVertex3f(*tri[k])
             glEnd()
             glDisable(GL_POLYGON_OFFSET_FILL)
-            glColor4f(1.0, 0.6, 0.0, 0.95)
+            glColor4f(*theme.gl(theme.ACCENT, 0.95))
             glBegin(g["GL_LINES"])
             for a, b in ((0, 1), (1, 2), (2, 0)):
                 glVertex3f(*tri[a])
@@ -580,7 +578,7 @@ class MeshViewer(QOpenGLWidget):
             )
             glEnable(GL_BLEND)
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
-            glColor4f(0.2, 0.8, 0.2, 0.3)
+            glColor4f(*theme.gl(theme.ACCENT, 0.25))
             size = max(self._plate_half, 10.0)
             glBegin(GL_QUADS)
             glVertex3f(-size, -size, z)
@@ -588,7 +586,7 @@ class MeshViewer(QOpenGLWidget):
             glVertex3f(size, size, z)
             glVertex3f(-size, size, z)
             glEnd()
-            glColor4f(0.2, 1.0, 0.2, 0.8)
+            glColor4f(*theme.gl(theme.ACCENT, 0.9))
             glBegin(GL_LINES)
             glVertex3f(-size, -size, z)
             glVertex3f(size, -size, z)
@@ -607,7 +605,7 @@ class MeshViewer(QOpenGLWidget):
         g = self._gl
         half = self._plate_half
         step = self._plate_step if self._plate_step > 0 else 1.0
-        g["glColor3f"](0.5, 0.5, 0.5)
+        g["glColor3f"](*theme.GL_HAIRLINE[:3])
         g["glBegin"](g["GL_LINES"])
         n = int(round(half / step))
         for i in range(-n, n + 1):

@@ -22,3 +22,5 @@ coverage.xml
 
 # Sample meshes/images (local only, not tracked)
 /samples/
+# UI screenshot harness output (local only, not tracked)
+/ui_shots/

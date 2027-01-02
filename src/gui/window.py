@@ -12,24 +12,29 @@ import contextlib
 from pathlib import Path
 
 import numpy as np
+from PyQt5.QtCore import QSize
+from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
     QAction,
     QCheckBox,
     QDoubleSpinBox,
     QFileDialog,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QToolBar,
     QVBoxLayout,
     QWidget,
 )
 
 from .busy import run_busy
 from .errors import report_errors, require_active_object, require_objects
+from .icons import icon
 from .scene import SceneModel
 from .viewer import MeshViewer
 
@@ -50,31 +55,30 @@ class MainWindow(QMainWindow):
         self.viewer = MeshViewer(parent=left_widget)
         left_layout.addWidget(self.viewer)
 
-        # Right: object list + controls
+        # Right: control panels (Objects / Cut Plane / Transform)
         right_widget = QWidget()
+        right_widget.setObjectName("sidebar")
         right_layout = QVBoxLayout(right_widget)
         right_layout.setContentsMargins(10, 10, 10, 10)
+        right_layout.setSpacing(12)
 
-        object_label = QLabel("Loaded Objects:")
-        object_label.setStyleSheet("font-weight: bold;")
-        right_layout.addWidget(object_label)
+        objects_group = QGroupBox("Objects")
+        objects_layout = QVBoxLayout(objects_group)
         self.object_list = QListWidget()
-        self.object_list.setMaximumWidth(150)
-        self.object_list.setMinimumWidth(100)
+        self.object_list.setMinimumWidth(180)
+        self.object_list.setMaximumWidth(260)
         self.object_list.itemSelectionChanged.connect(self._on_list_selection_changed)
-        right_layout.addWidget(self.object_list)
+        objects_layout.addWidget(self.object_list)
 
         self.delete_button = QPushButton("Delete Selected Object")
         self.delete_button.setEnabled(False)
         self.delete_button.clicked.connect(self._delete_selected_object)
-        right_layout.addWidget(self.delete_button)
+        objects_layout.addWidget(self.delete_button)
+        right_layout.addWidget(objects_group)
 
         # Cut plane panel
-        cut_label = QLabel("Cut Plane")
-        cut_label.setStyleSheet("font-weight: bold;")
-        right_layout.addWidget(cut_label)
-        cut_panel = QWidget()
-        cut_layout = QVBoxLayout(cut_panel)
+        cut_group = QGroupBox("Cut Plane")
+        cut_layout = QVBoxLayout(cut_group)
         self.cut_z_spin = QDoubleSpinBox()
         self.cut_z_spin.setRange(-100000.0, 100000.0)
         self.cut_z_spin.setSingleStep(0.1)
@@ -91,15 +95,15 @@ class MainWindow(QMainWindow):
         cut_btn = QPushButton("Cut Object Here")
         cut_btn.clicked.connect(self.perform_cut)
         cut_layout.addWidget(cut_btn)
-        right_layout.addWidget(cut_panel)
+        right_layout.addWidget(cut_group)
 
         content_layout.addWidget(left_widget, stretch=3)
         content_layout.addWidget(right_widget, stretch=1)
         main_layout.addLayout(content_layout)
 
         # Transform control panel (edits the active object)
-        rotation_panel = QWidget()
-        panel_layout = QGridLayout(rotation_panel)
+        transform_group = QGroupBox("Transform")
+        panel_layout = QGridLayout(transform_group)
         self.spin_x = self._add_spin(panel_layout, 0, "Rotate X (\u00b0):", -180.0, 180.0, 1.0)
         self.spin_y = self._add_spin(panel_layout, 1, "Rotate Y (\u00b0):", -180.0, 180.0, 1.0)
         self.spin_z = self._add_spin(panel_layout, 2, "Rotate Z (\u00b0):", -180.0, 180.0, 1.0)
@@ -117,7 +121,8 @@ class MainWindow(QMainWindow):
         )
         self.lock_ratio_check = QCheckBox("Lock proportions")
         panel_layout.addWidget(self.lock_ratio_check, 9, 0, 1, 2)
-        right_layout.addWidget(rotation_panel)
+        right_layout.addWidget(transform_group)
+        right_layout.addStretch(1)
 
         central.setLayout(main_layout)
         self.setCentralWidget(central)
@@ -144,6 +149,59 @@ class MainWindow(QMainWindow):
 
         self._create_actions()
         self._setup_menu()
+        self._setup_toolbar()
+
+    # ------------------------------------------------------------------ #
+    # Toolbar / theme hot-reload
+    # ------------------------------------------------------------------ #
+    def _setup_toolbar(self) -> None:
+        """Icon toolbar reusing the menu actions; menus keep everything."""
+        toolbar = QToolBar("Main", self)
+        toolbar.setObjectName("mainToolbar")
+        toolbar.setMovable(False)
+        toolbar.setFloatable(False)
+        toolbar.setIconSize(QSize(20, 20))
+        self.addToolBar(toolbar)
+
+        entries = (
+            (self.open_action, "folder-open"),
+            (self.project_open_action, "folder-input"),
+            (self.project_save_action, "folder-output"),
+            None,
+            (self.diff_action, "circle-minus"),
+            (self.union_action, "merge"),
+            (self.primitive_action, "box"),
+            (self.cut_action, "scissors"),
+            None,
+            (self.align_face_action, "align-horizontal-distribute-center"),
+            (self.center_action, "crosshair"),
+            None,
+            (self.measure_action, "ruler"),
+            (self.health_action, "activity"),
+            (self.prune_fragments_action, "trash-2"),
+            None,
+            (self.reconstruct_action, "scan"),
+        )
+        for entry in entries:
+            if entry is None:
+                toolbar.addSeparator()
+            else:
+                action, icon_name = entry
+                action.setIcon(icon(icon_name))
+                toolbar.addAction(action)
+
+        # Dev-only stylesheet hot-reload; invisible in the toolbar itself.
+        self.reload_theme_action = QAction("Reload Stylesheet", self)
+        self.reload_theme_action.setShortcut(QKeySequence("Ctrl+Shift+R"))
+        self.reload_theme_action.triggered.connect(self._reload_theme)
+        self.addAction(self.reload_theme_action)
+
+    def _reload_theme(self) -> bool:
+        from . import theme
+
+        ok = theme.reload_stylesheet()
+        self.statusBar().showMessage("Stylesheet reloaded" if ok else "Stylesheet reload failed")
+        return ok
 
     @staticmethod
     def _add_spin(layout, row, label, lo, hi, step, default=0.0):
