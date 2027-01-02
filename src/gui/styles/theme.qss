@@ -1,0 +1,266 @@
+/* stlmeddler theme overlay.
+ *
+ * Thin layer on top of Fusion + the dark QPalette from src/gui/theme.py.
+ * ${token} placeholders are substituted from theme.TOKENS at load, so this
+ * file never hard-codes colors and is live-reloadable (Ctrl+Shift+R).
+ * Accent is reserved for interactive state: hover, focus, selection,
+ * checked, pressed. Static chrome stays black/white/hairline.
+ */
+
+QMainWindow,
+QDialog {
+    background: ${panel};
+}
+
+/* ---- toolbar ---- */
+QToolBar#mainToolbar {
+    background: ${panel};
+    border: none;
+    border-bottom: 1px solid ${hairline};
+    padding: 4px;
+    spacing: 2px;
+}
+QToolBar#mainToolbar QToolButton {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 4px;
+}
+QToolBar#mainToolbar QToolButton:hover {
+    background: ${elevated};
+    border-color: ${hairline};
+}
+QToolBar#mainToolbar QToolButton:pressed,
+QToolBar#mainToolbar QToolButton:checked {
+    background: ${accent};
+    color: ${on_accent};
+}
+QToolBar#mainToolbar QToolButton:disabled {
+    color: ${disabled};
+}
+QToolBar::separator {
+    background: ${hairline};
+    width: 1px;
+    margin: 4px 6px;
+}
+
+/* ---- menus ---- */
+QMenuBar {
+    background: ${panel};
+    border-bottom: 1px solid ${hairline};
+}
+QMenuBar::item:selected {
+    background: ${elevated};
+}
+QMenu {
+    background: ${panel};
+    border: 1px solid ${hairline};
+}
+QMenu::item {
+    padding: 4px 24px 4px 10px;
+}
+QMenu::item:selected {
+    background: ${accent};
+    color: ${on_accent};
+}
+QMenu::separator {
+    height: 1px;
+    background: ${hairline};
+    margin: 4px 8px;
+}
+
+/* ---- sidebar panels ---- */
+#sidebar {
+    background: ${canvas};
+    border-left: 1px solid ${hairline};
+}
+QGroupBox {
+    border: 1px solid ${hairline};
+    border-radius: 6px;
+    margin-top: 12px;
+    padding-top: 6px;
+    font-weight: bold;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 10px;
+    padding: 0 4px;
+}
+QGroupBox:disabled {
+    border-color: ${hairline};
+}
+
+/* ---- buttons ---- */
+QPushButton {
+    background: ${elevated};
+    border: 1px solid ${hairline};
+    border-radius: 4px;
+    padding: 5px 10px;
+}
+QPushButton:hover {
+    border-color: ${accent};
+}
+QPushButton:focus {
+    border-color: ${accent};
+}
+QPushButton:pressed {
+    background: ${accent};
+    color: ${on_accent};
+}
+QPushButton:checked {
+    background: ${accent_dim};
+    border-color: ${accent};
+    color: ${text};
+}
+QPushButton:disabled {
+    background: ${panel};
+    color: ${disabled};
+    border-color: ${hairline};
+}
+
+/* ---- inputs (spin buttons left to Fusion: native arrows) ---- */
+QLineEdit,
+QDoubleSpinBox,
+QSpinBox {
+    background: ${canvas};
+    border: 1px solid ${hairline};
+    border-radius: 4px;
+    padding: 3px 6px;
+    selection-background-color: ${accent};
+    selection-color: ${on_accent};
+}
+QLineEdit:focus,
+QDoubleSpinBox:focus,
+QSpinBox:focus {
+    border-color: ${accent};
+}
+QLineEdit:disabled,
+QDoubleSpinBox:disabled,
+QSpinBox:disabled {
+    color: ${disabled};
+    border-color: ${hairline};
+}
+
+/* Spin box stepper buttons: styled arrows (theme-colored chevrons),
+   because QSS styling disables the native Fusion arrows. */
+QSpinBox::up-button,
+QDoubleSpinBox::up-button {
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 16px;
+    height: 12px;
+    border-left: 1px solid ${hairline};
+    border-bottom: 1px solid ${hairline};
+    border-top-right-radius: 4px;
+    background: ${elevated};
+}
+QSpinBox::down-button,
+QDoubleSpinBox::down-button {
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 16px;
+    height: 12px;
+    border-left: 1px solid ${hairline};
+    border-top: 1px solid ${hairline};
+    border-bottom-right-radius: 4px;
+    background: ${elevated};
+}
+QSpinBox::up-button:hover,
+QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover,
+QDoubleSpinBox::down-button:hover {
+    border-color: ${accent_dim};
+}
+QSpinBox::up-arrow,
+QDoubleSpinBox::up-arrow {
+    image: url(${arrows}/chevron-up.svg);
+    width: 12px;
+    height: 12px;
+}
+QSpinBox::down-arrow,
+QDoubleSpinBox::down-arrow {
+    image: url(${arrows}/chevron-down.svg);
+    width: 12px;
+    height: 12px;
+}
+
+/* ---- check boxes ---- */
+QCheckBox::indicator {
+    width: 14px;
+    height: 14px;
+    border: 1px solid ${hairline};
+    border-radius: 3px;
+    background: ${canvas};
+}
+QCheckBox::indicator:hover {
+    border-color: ${accent};
+}
+QCheckBox::indicator:checked {
+    background: ${accent};
+    border-color: ${accent};
+}
+
+/* ---- lists ---- */
+QListWidget {
+    background: ${canvas};
+    border: 1px solid ${hairline};
+    border-radius: 4px;
+    padding: 2px;
+    outline: none;
+}
+QListWidget::item {
+    padding: 4px 6px;
+    border-radius: 3px;
+}
+QListWidget::item:hover {
+    background: ${elevated};
+}
+QListWidget::item:selected {
+    background: ${accent};
+    color: ${on_accent};
+}
+
+/* ---- scrollbars ---- */
+QScrollBar:vertical {
+    background: ${canvas};
+    width: 10px;
+    margin: 0;
+}
+QScrollBar:horizontal {
+    background: ${canvas};
+    height: 10px;
+    margin: 0;
+}
+QScrollBar::handle {
+    background: ${hairline};
+    border-radius: 4px;
+    min-height: 24px;
+    min-width: 24px;
+}
+QScrollBar::handle:hover {
+    background: ${accent_dim};
+}
+QScrollBar::add-line,
+QScrollBar::sub-line {
+    height: 0;
+    width: 0;
+}
+QScrollBar::add-page,
+QScrollBar::sub-page {
+    background: transparent;
+}
+
+/* ---- status bar ---- */
+QStatusBar {
+    background: ${panel};
+    border-top: 1px solid ${hairline};
+}
+
+/* ---- viewer help overlay (set objectName in viewer.py) ---- */
+#helpOverlay {
+    background: rgba(10, 10, 10, 210);
+    border: 1px solid ${hairline};
+    border-radius: 4px;
+    color: ${text};
+}

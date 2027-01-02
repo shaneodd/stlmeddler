@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import QApplication
 
 # Ensure src package can be imported when running this script directly
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from src.gui.theme import apply_theme
 from src.gui.window import MainWindow
 
 
@@ -35,6 +36,7 @@ def main():
     QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
     _configure_opengl()
     app = QApplication(sys.argv)
+    apply_theme(app)
     window = MainWindow()
     window.showMaximized()
     sys.exit(app.exec_())
